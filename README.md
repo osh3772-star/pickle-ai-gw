@@ -1,0 +1,257 @@
+# ai-gw — 멀티-AI 웹 게이트웨이
+
+여러 AI 웹 앱(Gemini · ChatGPT · Claude)에 **같은 계약**으로 질문하고, 답변을 Markdown 파일로 받는 게이트웨이입니다.
+1호 어댑터는 **Gemini `4 Neon` · `높음`** 으로, 프롬프트를 보내기 **직전에** 모드를 읽어 확인하고 다르면 메뉴로 재설정한 뒤 다시 읽어 확인합니다. 확인되지 않으면 **보내지 않고** `F-MODEL`로 끝납니다.
+
+```
+/workspace/ai-gw
+├── bin/ai-gw              실행 런처(셸) — node를 PATH 밖에서도 찾는다
+├── bin/ai-gw.mjs          프로세스 엔트리
+├── lib/
+│   ├── contract.mjs       상태 코드 · 종료 코드 · 판정줄/JSON 출력
+│   ├── lock.mjs           프로필당 1회 실행 파일 락 (O_EXCL · PID 검증 · 고아 락 회수)
+│   ├── cdp-bridge.mjs     pickle-ultra cdp-daemon.sock 프로토콜 클라이언트
+│   ├── gemini-mode.mjs    모드 버튼 라벨 파싱/비교 (순수 함수)
+│   ├── dom2md.mjs         응답 DOM → 트리(페이지) → Markdown(노드)
+│   └── cli.mjs            ask / providers / doctor
+├── adapters/
+│   ├── base.mjs           5단계 표준 인터페이스 + 공통 phase 실행기
+│   ├── gemini.mjs         1호 완전 구현
+│   ├── gemini-page.mjs    페이지 안에서 실행되는 함수들(자기완결)
+│   ├── chatgpt.mjs        2호 스켈레톤 (F-UNSUPPORTED_YET + 셀렉터 계약 주석)
+│   ├── claude.mjs         3호 스켈레톤
+│   └── index.mjs          프로바이더 레지스트리
+├── tests/                 Chrome 없이 전체 검증 (mock daemon + fake DOM)
+├── tools/live-check.sh    실브라우저 왕복 1회 검증 스크립트
+├── deploy/                CDP 데몬 systemd 유닛 예시
+└── out/                   기본 산출물 디렉터리(AI_GW_OUT_DIR로 변경 가능)
+```
+
+## 빠른 사용
+
+```bash
+cd /workspace/ai-gw
+
+./bin/ai-gw providers
+./bin/ai-gw doctor                       # 데몬/소켓/락/어댑터 점검
+
+./bin/ai-gw ask -p "질문"                 # out/<시각>-gemini.md 로 저장, 판정줄 출력
+./bin/ai-gw ask -f prompt.md -o answer.md --timeout 300
+./bin/ai-gw ask -p "질문" --json          # 기계용 JSON 한 덩어리
+./bin/ai-gw ask -p "질문" --stdout        # 답변 본문은 stdout, 판정줄은 stderr
+./bin/ai-gw ask --provider chatgpt -p x   # F-UNSUPPORTED_YET (스켈레톤)
+```
+
+주요 옵션: `--provider gemini|chatgpt|claude`, `--model 4-neon`, `--reasoning high|standard|low|auto`,
+`-p/--prompt`, `-f/--prompt-file`(`-` = stdin), `-o/--out`, `--json`, `--stdout`,
+`--state-dir`(기본 `/workspace/pickle-ultra/.state`), `--timeout <초>`(기본 180),
+`--keep-alive`, `--new-chat`, `--lock-dir`, `--space`.
+
+## 판정과 종료 코드
+
+| status | 뜻 | 다음에 할 일 | exit |
+|---|---|---|---|
+| `ok` | 답변 저장 완료 | — | 0 |
+| `F-BADARG` | 인자/프롬프트 문제 | 호출 수정 | 2 |
+| `F-BUSY` | 같은 프로필을 다른 실행이 점유 | 잠시 후 재시도 | 4 |
+| `F-AUTH` | 로그인 필요/세션 만료 | 그 프로필로 브라우저 로그인 | 10 |
+| `F-MODEL` | 요청한 모델·사고수준을 확정 못 함 | 모드 수동 확인 또는 셀렉터 갱신 | 11 |
+| `F-TIMEOUT` | 시간 안에 완료 못 됨 | `--timeout` 상향 / 부분답변 확인 | 12 |
+| `F-NET` | 데몬 없음·연결 끊김·Chrome 없음 | 데몬 기동 | 13 |
+| `F-JS` | 페이지 스크립트/어댑터 실패 | detail 확인 | 14 |
+| `F-EMPTY` | 응답은 있으나 본문이 빔 | 재시도 | 15 |
+| `F-UNSUPPORTED_YET` | 스켈레톤 어댑터 | 2호 구현 | 16 |
+| `F-INTERNAL` | 분류되지 않은 오류 | detail 확인 | 17 |
+
+판정줄 예:
+
+```
+status=ok provider=gemini model=4-neon reasoning=high ms=8456 mode="4 Neon · 높음" attempts=1 turns=1 chars=5321 out=/workspace/ai-gw/out/20261129-180012-gemini.md
+status=F-MODEL provider=gemini model=4-neon reasoning=high ms=5210 reason=mode_not_applied
+```
+
+`--json`은 같은 정보를 `{ok,status,provider,model,reasoning,ms,reason,out,chars,turns,warnings,detail}`로 냅니다.
+
+## 실행 순서 (왜 이 순서인가)
+
+```
+락 → 데몬 연결 → checkAuth → (--new-chat) → ensureModelAndReasoning
+   → submitPrompt(삽입 검증 → 전송 관찰) → waitForCompletion → extractMarkdown → 파일 저장
+```
+
+- **락**: 브라우저 하나에 실행 하나. 두 게이트웨이가 동시에 렌더러를 요구하면 이 컨테이너의
+  `RLIMIT_NPROC=256`에서 `pthread_create: EAGAIN`으로 데몬이 죽습니다. 그래서 대기하지 않고 즉시 `F-BUSY`.
+  락은 **브라우저 상태 디렉터리 밖**(`<ai-gw>/.run/locks/<state-dir 해시>.lock`)에 만들어 `.state`를 건드리지 않습니다.
+- **모드 고정**: 두 곳에서 읽습니다 (`lib/gemini-mode.mjs` + `adapters/gemini.mjs`).
+  ① 알약(`bard-mode-switcher button`)의 텍스트/`aria-label` — 요청과 다르면 이걸로 끝.
+  ② 2026-11 UI처럼 알약이 **모델 이름만** 보여주고(버전 없음, `Neon`) 사고수준을 `사고 수준`
+  하위 메뉴로 옮긴 경우, 메뉴를 열어 `selected` 표시가 붙은 **모델 행**(`심층 분석 / 4 Neon`)과
+  **사고수준 행**(`높음 / 매우 철저함`)을 읽습니다. 버전을 알약에서 못 읽는다고 `F-MODEL`로
+  끊지 않고, 메뉴가 실제로 표시하는 값을 근거로 삼습니다.
+  다르면 `4 Neon` → `사고 수준 → 높음`을 골라 클릭하고 **다시 읽어** 확인합니다.
+  `2.5 Pro 자동` 같은 상태로 보내는 사고를 원천 차단하는 지점입니다.
+- **클릭은 한 스크립트 안에서**: 행 찾기 → 표시 → 클릭을 서로 다른 phase 로 나누면 그 사이
+  (100~300ms)에 Angular 가 메뉴를 다시 그려 표시가 붙은 노드가 사라집니다(`element_not_found`).
+  그래서 `pickRow()` 가 한 phase 안에서 찾고·표시하고·누릅니다.
+- **페이지 안에서 기다리기**: `acquirePage` 는 매번 그 탭의 로딩을 멈춥니다(`Page.stopLoading`).
+  노드에서 폴링하면 그때마다 앱의 지연 청크·데이터 요청이 끊겨 셸만 그려진 채 멈춥니다.
+  그래서 대기(앱 준비·메뉴·사고수준·완료)는 **페이지 안 루프**로 돌립니다(`waitInPage`).
+- **삽입 검증**: 긴 Markdown은 1,800자 청크로 `Input.insertText`, 삽입 후 편집기 내용과 프롬프트를
+  비교(공백 정규화, 97~103%, 끝 30자 일치). 줄바꿈이 유실되면 `Shift+Enter` 줄 단위로 재시도하고,
+  그래도 불일치면 **전송하지 않고** `F-JS/prompt_insert_mismatch`.
+- **전송 관찰**: 클릭/Enter 후 턴 수 증가·편집기 비움·중지버튼 중 하나가 보여야 성공.
+  아무 일도 없으면 `F-JS/send_not_observed` — 재전송(중복 질문)은 하지 않습니다.
+- **완료 판정**: 중지 버튼 소멸 **그리고** 본문 길이가 `AI_GW_STABLE_MS`(기본 1.5s) 동안 불변,
+  3회 이상 표본. 시간 초과면 `F-TIMEOUT` + `*.partial.md` 보존.
+- **추출**: 복사 버튼/클립보드 대신 DOM을 JSON 트리로 직렬화하고 노드에서 Markdown으로 변환합니다
+  (제목·문단·중첩목록·코드펜스·표·인용·링크·강조). 페이지 쪽은 태그/속성/텍스트만 옮기고,
+  실제 변환 규칙은 브라우저 없이 테스트됩니다.
+
+## 운영 (프로덕션)
+
+**ai-gw는 Chrome과 데몬의 수명주기를 관리하지 않습니다.** 브라우저는 감독 하에 하나만 떠 있어야 하고,
+게이트웨이는 그 소켓에 붙기만 합니다. 데몬이 없으면 `F-NET/daemon_down`으로 즉시 끝납니다
+(게이트웨이가 몰래 Chrome을 띄워 스레드 한도를 넘기는 일을 막기 위한 의도적 경계).
+
+```bash
+# 감독자(systemd/pm2 등)가 띄우는 쪽 — 예: pickle-ultra 기본 프로필
+export PICKLE_ULTRA_STATE_DIR=/workspace/pickle-ultra/.state
+node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.mjs --status (자동 기동)
+```
+
+로그인은 그 프로필에서 **사람이 한 번** 합니다(`gemini.google.com/app`). 세션이 만료되면
+게이트웨이는 `F-AUTH`를 돌려주고, 호출자는 로그인 후 다시 부르면 됩니다.
+
+동시성: 프로필당 1실행(락). 여러 워커가 필요하면 **프로필을 나누고** `--state-dir`를 각각 주세요
+(락 키가 state-dir 해시라 서로 막지 않습니다). 같은 프로필에 병렬로 붙이면 탭은 공유되지만
+모델/대화가 섞이므로 권장하지 않습니다.
+
+### 환경 변수
+
+| 변수 | 기본 | 설명 |
+|---|---|---|
+| `AI_GW_STATE_DIR` | `/workspace/pickle-ultra/.state` | 브라우저 상태 디렉터리 |
+| `AI_GW_LOCK_DIR` | `<ai-gw>/.run/locks` | 락 디렉터리 |
+| `AI_GW_NODE` | — | node 실행 파일 강제 지정 |
+| `AI_GW_OUT_DIR` | `<ai-gw>/out` | `-o` 없을 때 저장 디렉터리 |
+| `AI_GW_POLL_MS` | 700 | 완료 폴링 간격 |
+| `AI_GW_STABLE_MS` | 1500 | 본문 안정 판정 시간 |
+| `AI_GW_APP_SETTLE_MS` | 1000 | 앱 로드 후 대기 |
+| `AI_GW_APP_WAIT_MS` | 20000 | 앱 셸(입력창/모드버튼/로그인 신호) 대기 상한 |
+| `AI_GW_MENU_MS` | 2500 | 모드 메뉴 열림 대기 |
+| `AI_GW_SEND_MS` | 10000 | 전송 관찰 창 |
+| `AI_GW_MODE_ATTEMPTS` | 3 | 모드 재설정 시도 횟수 |
+| `AI_GW_CHUNK` | 1800 | 프롬프트 삽입 청크 크기 |
+| `AI_GW_STRICT_VERSION` | 1 | `Neon`처럼 버전 없는 라벨을 불신 |
+
+## 테스트
+
+```bash
+bash tests/run-tests.sh            # 전체 (Chrome·네트워크·pickle-ultra 수정 없음)
+bash tests/run-tests.sh --list     # 스위트 목록
+bash tests/run-tests.sh --only gemini... (mode, dom2md, serialize, lock, contract, args, bridge, integration)
+```
+
+구성:
+
+- `tests/fake-dom.mjs` — 필요한 만큼의 DOM과 CSS 셀렉터 엔진(`[attr*=v]`, descendant, `>` 등)
+- `tests/mock-daemon.mjs` — **진짜 cdp-daemon 프로토콜**(유닉스 소켓, NDJSON, `taskSpace/acquirePage`)로
+  어댑터가 만든 스크립트를 그대로 실행. 시나리오 파일로 `auth`, 초기 모드, `modeStuck`, `reasoningStuck`,
+  `stopForever`, `sendNoop`, 스트리밍 시간을 바꿉니다.
+- `mode` — 라벨 파싱/비교/옵션 매칭 (높음·자동·2.5 Pro·버전 없는 라벨 경계)
+- `dom2md` — Markdown 변환 규칙 (중첩목록·코드펜스·표·인용·강조·개행)
+- `serialize` — 실제 직렬화 함수 소스를 fake DOM에 실행해 왕복 확인, UI 버튼 제외 확인
+- `lock` — 경합/죽은 PID/만료 TTL/반쯤 쓰인 락/프로필 격리
+- `bridge` — 소켓 프로토콜, 페이지 예외 표면화, 타임아웃 `outcome=unknown`, 데몬 없음 `F-NET`
+- `integration` — 실제 CLI 프로세스로 19개 시나리오: 정상/모드 재설정/모드 고착/모드 버튼 없음/
+  로그인 필요/세션 없음/응답 타임아웃+부분파일/전송 안 됨/긴 프롬프트/`--json`/`--stdout`/
+  `--keep-alive`/스켈레톤/데몬 없음/락 경합/인자 오류/providers/doctor
+
+## 새 프로바이더 추가 (ChatGPT · Claude)
+
+1. `adapters/base.mjs`의 5단계를 구현합니다: `checkAuth`, `ensureModelAndReasoning`, `submitPrompt`,
+   `waitForCompletion`, `extractMarkdown`.
+2. 페이지 안에서 실행되는 함수는 `adapters/gemini-page.mjs`처럼 **자기완결 함수**로 두고
+   `Function.prototype.toString()`으로 스크립트에 심습니다(클로저 참조 금지).
+3. 모드 비교는 `lib/gemini-mode.mjs`를 그대로 재사용합니다(모델/사고수준 어휘는 프로바이더 중립적).
+4. 응답 추출은 `lib/dom2md.mjs`의 `serializeResponse` + `treeToMarkdown`을 그대로 씁니다
+   (셀렉터만 프로바이더별).
+5. `adapters/index.mjs`에 등록하고 `state: 'implemented'`로 바꿉니다. 그 전까지는 스켈레톤이
+   `F-UNSUPPORTED_YET`을 돌려주므로, 미완성 어댑터가 정상 동작으로 오인되지 않습니다.
+6. 스켈레톤의 예상 셀렉터·계약은 `adapters/chatgpt.mjs`, `adapters/claude.mjs` 머리 주석에 정리해 두었습니다.
+
+## 11차 빌드 루프 종료 후 실브라우저 왕복 1회 검증
+
+스크립트 한 번으로도 됩니다(데몬이 없으면 `--start-daemon`을 줘야 Chrome이 뜹니다):
+
+```bash
+/workspace/ai-gw/tools/live-check.sh                 # 이미 떠 있는 데몬 사용
+/workspace/ai-gw/tools/live-check.sh --start-daemon  # 데몬이 없을 때 (Chrome 기동)
+```
+
+빌드 루프가 아직 `running`이면 이 스크립트는 같은 프로필 보호를 위해 exit 3으로 멈춥니다.
+아래는 같은 절차를 손으로 할 때입니다.
+
+Chrome을 새로 띄우지 않고, **이미 로그인된 프로필의 데몬**에 붙여 확인합니다.
+
+```bash
+cd /workspace/ai-gw
+export AI_GW_STATE_DIR=/workspace/pickle-ultra/.state
+
+# 0) 11차 루프가 끝났는지 확인 (실행 중이면 건너뛴다)
+cat /workspace/handoffs/🔨-pickle-ultra-무한-빌드-루프-11차/meta.json | grep '"state"'
+
+# 1) 데몬이 없으면 감독자가 한 번 띄운다 (이때만 Chrome이 뜬다)
+ls -l "$AI_GW_STATE_DIR/cdp-daemon.sock" || \
+  PICKLE_ULTRA_STATE_DIR="$AI_GW_STATE_DIR" node /workspace/pickle-ultra/bin/cdp-client.mjs --status
+
+# 2) 사전 점검 — 데몬 up, chrome up, 어댑터 implemented
+./bin/ai-gw doctor
+
+# 3) 모드 고정 + 왕복 1회 (답변은 out/ 에 .md로 저장)
+./bin/ai-gw ask --timeout 300 -p '한 문장으로 자기소개만 해줘. 다른 말은 붙이지 마.' -o /tmp/ai-gw-live.md
+
+# 4) 확인 포인트
+grep -E '^status=|^mode=' <(./bin/ai-gw ask --timeout 300 -p 'ok' --json)
+head -20 /tmp/ai-gw-live.md
+```
+
+기대 결과: `status=ok`, `mode="4 Neon 높음"`, `attempts`는 0 또는 1, `out` 파일에 Markdown 본문.
+`F-MODEL`이면 `bard-mode-switcher` 셀렉터/라벨이 바뀐 것이므로
+`./bin/ai-gw ask ... --json`의 `detail`(`seen`, `seen_source`, `options`, `blocker`)을 보고
+`GEMINI_CFG`를 갱신합니다.
+`detail.blocker` 가 채워져 있으면 **셀렉터 문제가 아니라 그 요소가 모드 알약을 가리고 있는 것**입니다
+(2026-11-29 실측: `section.gem-banner-container < gem-banner < condensed-tos-disclaimer` — Gemini 약관/공지
+배너). 약관 확인은 사람이 하는 일이라 게이트웨이가 대신 누르지 않습니다. 그 화면을 한 번 정리한 뒤
+다시 실행하세요.
+`F-AUTH`면 그 프로필에서 `gemini.google.com/app` 로그인 후 재시도합니다.
+
+### 프로필 경로 (반드시 `PICKLE_ULTRA_PROFILE`)
+
+`cdp-daemon.mjs` 는 `PICKLE_ULTRA_PROFILE` 이 없으면 **자기 디렉터리 기준 `<tree>/bin/profile`** 을
+씁니다. pickle-ultra 의 `bin/pu-config.sh` 는 `<state-dir>/profile` 을 쓰므로, 이 값을 주지 않으면
+게이트웨이가 **로그인 안 된 새 프로필**로 Chrome 을 띄워 알약 없는(또는 `자동 모드`) 화면을 보고
+`F-MODEL/mode_button_missing` 으로 끝납니다. `tools/live-check.sh` 는 이제 이 값을 직접 넘깁니다.
+손으로 띄울 때도 같이 주세요:
+
+```bash
+PICKLE_ULTRA_STATE_DIR=/workspace/pickle-ultra/.state \
+PICKLE_ULTRA_PROFILE=/workspace/pickle-ultra/.state/profile \
+  node /workspace/pickle-ultra/bin/cdp-daemon.mjs
+```
+
+### 이 컨테이너에서의 실측 (2026-11-29)
+
+- `RLIMIT_NPROC=256` 에서 Chrome 이 스레드 고갈(`pthread_create: EAGAIN`, `.state/cdp-chrome.log` 에 6천 건대)에
+  걸리면 앱이 **껍데기만** 그려집니다 — 사이드바는 있는데 모델 알약이 없거나(`switchers=0`) 대화 본문이
+  렌더되지 않습니다. `PU_RENDERER_LIMIT=1`(pickle-ultra 옵트인)로 렌더러를 1개로 줄이면 증상이 줄어듭니다.
+- 그래도 앱 상태에 따라 `mode_button_missing` 이 간헐적으로 납니다. `detail.blocker`/`switchers`/`viewport`
+  가 원인을 말해 줍니다.
+
+## 보안 · 격리
+
+- 게이트웨이는 **비밀값을 읽지 않습니다**: 비밀번호/쿠키/토큰을 조회·저장·출력하지 않고,
+  브라우저 프로필은 pickle-ultra가 관리합니다.
+- **pickle-ultra 트리는 읽기 전용 참조**입니다(소켓 규약 확인용). 산출물·락·로그를 그 안에 쓰지 않습니다.
+- 자식 프로세스로 Chrome을 띄우지 않습니다(격리 규칙 + 스레드 한도).
+- 실행 중 만든 파일은 `out/*.md`(0600), 락(0600), `.partial.md`(0600)뿐입니다.

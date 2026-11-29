@@ -1,0 +1,317 @@
+// ai-gw · adapters/gemini-page.mjs
+//
+// The page-side half of the Gemini adapter. Every function here is serialised
+// with Function.prototype.toString() and evaluated inside the page, so each one
+// must be self-contained: no imports, no closure over module state, only its
+// `arg` and the page globals (document, location, window).
+//
+// Keeping this surface small is deliberate. The gateway's decisions (is this
+// the right mode? did the prompt land? is the answer finished?) live in Node,
+// where they are unit-tested; the page only reports facts and performs the
+// narrow actions Node asks for ("tag the 3rd menu option", "insert this chunk").
+
+// Facts the adapter needs before every decision. `mode` is text + aria-label,
+// because Gemini puts the human label on the button's text and the full
+// sentence ("현재 Neon 높음 모드 사용 중") in aria-label, and either can change
+// between releases.
+export function pageProbe(arg) {
+  const cfg = arg || {};
+  const pick = (sels) => {
+    const list = sels || [];
+    for (let i = 0; i < list.length; i++) {
+      let e = null;
+      try { e = document.querySelector(list[i]); } catch (err) { e = null; }
+      if (e) return e;
+    }
+    return null;
+  };
+  const all = (sels) => {
+    const out = [];
+    const seen = [];
+    const list = sels || [];
+    for (let i = 0; i < list.length; i++) {
+      let els = null;
+      try { els = document.querySelectorAll(list[i]); } catch (err) { els = null; }
+      if (!els) continue;
+      for (let k = 0; k < els.length; k++) {
+        const e = els[k];
+        if (seen.indexOf(e) >= 0) continue;
+        seen.push(e);
+        out.push(e);
+      }
+    }
+    return out;
+  };
+  const txt = (e) => {
+    if (!e) return '';
+    let v = '';
+    if (e.innerText != null && e.innerText !== undefined && String(e.innerText).length) v = e.innerText;
+    else if (e.textContent != null) v = e.textContent;
+    else if (e.value != null) v = e.value;
+    return String(v || '').replace(/\r/g, '').trim();
+  };
+  const attr = (e, n) => (e && e.getAttribute ? (e.getAttribute(n) || '') : '');
+  // Is this row actually on screen? The 2026-11 UI keeps the 사고 수준 rows in
+  // the DOM while its submenu is closed; clicking one of those lands nowhere,
+  // so "exists" and "can be clicked" must be reported separately.
+  const visible = (e) => {
+    if (!e || typeof e.getBoundingClientRect !== 'function') return true;
+    try {
+      const cs = (typeof window !== 'undefined' && window.getComputedStyle) ? window.getComputedStyle(e) : null;
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      const r = e.getBoundingClientRect();
+      return !(r && (r.width === 0 || r.height === 0));
+    } catch (err) { return true; }
+  };
+  const chosen = (e) =>
+    /(^|\s)selected(\s|$)/.test(attr(e, 'class')) ||
+    attr(e, 'aria-checked') === 'true' ||
+    attr(e, 'aria-selected') === 'true';
+
+  const btn = pick(cfg.modeButton);
+  const editor = pick(cfg.editor);
+  const sendEl = pick(cfg.send);
+  const stopEl = pick(cfg.stop);
+
+  // Turn count: use the first selector family that matches, not the union —
+  // `model-response` and its inner `.model-response-text` both match a single
+  // answer, and a union would count that answer twice and make deltas lie.
+  let turnEls = [];
+  const turnSels = cfg.turns || [];
+  for (let i = 0; i < turnSels.length; i++) {
+    let l = null;
+    try { l = document.querySelectorAll(turnSels[i]); } catch (err) { l = null; }
+    if (l && l.length) { turnEls = Array.prototype.slice.call(l); break; }
+  }
+  const lastTurn = turnEls.length ? turnEls[turnEls.length - 1] : null;
+
+  let editorText = '';
+  if (editor) {
+    const tag = String(editor.tagName || '').toLowerCase();
+    if (tag === 'textarea' || tag === 'input') editorText = String(editor.value == null ? '' : editor.value);
+    else editorText = String((editor.innerText != null ? editor.innerText : editor.textContent) || '');
+  }
+
+  const optEls = all(cfg.optionSelectors);
+  const options = [];
+  for (let i = 0; i < optEls.length; i++) {
+    options.push({
+      i: i,
+      text: txt(optEls[i]),
+      role: attr(optEls[i], 'role'),
+      cls: attr(optEls[i], 'class'),
+      vis: visible(optEls[i]),
+      sel: chosen(optEls[i]),
+    });
+  }
+
+  const bodyEl = document.body;
+  const btnParentEl = btn ? (btn.parentElement || btn.parentNode) : null;
+  const btnParent = btnParentEl ? txt(btnParentEl) : '';
+  const count = (s) => { try { return document.querySelectorAll(s).length; } catch (err) { return -1; } };
+  // What sits on top of the mode pill's own centre? A consent/ToS banner over
+  // the composer is not a selector problem, and saying which element covers it
+  // is what tells the operator to dismiss it instead of hunting for a selector.
+  const blocker = (() => {
+    if (!btn || typeof btn.getBoundingClientRect !== 'function' || typeof document.elementFromPoint !== 'function') return '';
+    try {
+      const r = btn.getBoundingClientRect();
+      const el = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      if (!el || el === btn || (btn.contains && btn.contains(el))) return '';
+      const chain = [];
+      let c = el;
+      for (let i = 0; i < 4 && c; i++) {
+        chain.push(String(c.tagName || '').toLowerCase() + (c.className ? '.' + String(c.className).split(' ')[0] : ''));
+        c = c.parentElement;
+      }
+      return chain.join(' < ');
+    } catch (err) { return ''; }
+  })();
+  return {
+    url: String(location.href || ''),
+    title: String(document.title || ''),
+    visibility: (typeof document.visibilityState === 'string' ? document.visibilityState : ''),
+    responses: count('model-response'),
+    markdown: count('.markdown'),
+    switchers: count('bard-mode-switcher'),
+    blocker,
+    vw: (typeof innerWidth === 'number' ? innerWidth : -1),
+    vh: (typeof innerHeight === 'number' ? innerHeight : -1),
+    trailing: (() => {
+      try {
+        const t = document.querySelector('.trailing-actions-wrapper');
+        return t ? String(t.outerHTML || '').replace(/\s+/g, ' ').slice(0, 500) : '';
+      } catch (err) { return ''; }
+    })(),
+    bodyLen: bodyEl ? String(bodyEl.innerText || '').length : 0,
+    mode: btn ? { text: txt(btn), aria: attr(btn, 'aria-label'), title: attr(btn, 'title'), container: btnParent.slice(0, 160) } : null,
+    editor: editor ? { present: true, text: editorText } : null,
+    send: !!sendEl,
+    sendLabel: sendEl ? (txt(sendEl) || attr(sendEl, 'aria-label')) : '',
+    stop: !!stopEl,
+    turns: turnEls.length,
+    lastText: lastTurn ? txt(lastTurn) : '',
+    signIn: !!pick(cfg.signIn),
+    options,
+    bodyText: bodyEl ? txt(bodyEl).slice(0, 400) : '',
+  };
+}
+
+// Page-side twin of lib/gemini-mode.mjs parseReasoningOption. A page function
+// is serialised with Function.prototype.toString(), so it cannot close over the
+// module's token table — the table has to live inside it.
+export function pageReasoningLevel(text) {
+  const LEVELS = {
+    high: ['높음', '높게', '깊게', 'high'],
+    standard: ['보통', '기본', '중간', 'standard'],
+    low: ['낮음', '최소', '빠르게', 'low'],
+    auto: ['자동', '동적', 'auto'],
+  };
+  const lines = String(text == null ? '' : text).split('\n').map((s) => s.trim()).filter(Boolean);
+  if (!lines.length) return '';
+  const stripped = lines[0].replace(
+    /^(사고\s*수준|thinking\s*level|reasoning(?:\s*level)?)\s*[:·=‑-]?\s*/i,
+    ''
+  ).trim();
+  if (!stripped) return '';
+  const label = stripped.split(/[:·(—–]/)[0].trim().toLowerCase();
+  if (!label) return '';
+  const keys = Object.keys(LEVELS);
+  for (let i = 0; i < keys.length; i++) {
+    const toks = LEVELS[keys[i]];
+    for (let k = 0; k < toks.length; k++) if (toks[k] === label) return keys[i];
+  }
+  return '';
+}
+
+// Page-side twin of lib/gemini-mode.mjs isModelOption (same reason as
+// pageReasoningLevel: no closure over module scope).
+export function pageIsModelOption(text, model) {
+  const WORDS = 'neon|네온|flash|pro(?:\\s*exp)?|ultra';
+  const canon = (w) => {
+    const v = String(w || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (v === '네온') return 'neon';
+    if (v.indexOf('pro') === 0) return 'pro';
+    return v;
+  };
+  const flat = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+  let version = null;
+  let name = null;
+  const m1 = flat.match(new RegExp('(\\d+(?:\\.\\d+)?)\\s*[-_. ]?\\s*(' + WORDS + ')', 'i'));
+  const m2 = flat.match(new RegExp('(' + WORDS + ')\\s*(\\d+(?:\\.\\d+)?)', 'i'));
+  const m3 = flat.match(new RegExp('(' + WORDS + ')', 'i'));
+  if (m1) { version = m1[1]; name = canon(m1[2]); }
+  else if (m2) { version = m2[2]; name = canon(m2[1]); }
+  else if (m3) { name = canon(m3[1]); }
+  if (!name) return false;
+  const sm = String(model == null ? '' : model).match(new RegExp('(\\d+(?:\\.\\d+)?)?\\s*[-_. ]?\\s*(' + WORDS + ')', 'i'));
+  if (!sm) return false;
+  const wantName = canon(sm[2]);
+  const wantVer = sm[1] || null;
+  if (name !== wantName) return false;
+  if (!wantVer) return true;
+  if (!version) return false;
+  return String(version).split('.')[0] === String(wantVer).split('.')[0];
+}
+
+// Tag the last element matching `arg.selectors` so a real mouse click can be
+// sent to it by its own selector. Returns the tag selector.
+//
+// "Last" alone is not enough in this app: Angular renders responsive duplicates
+// (a hidden copy of the composer toolbar next to the visible one), and tagging a
+// hidden copy makes the click guard refuse a button that is plainly on screen.
+// The last *visible* match wins; when none is visible the last match is kept, so
+// a genuinely hidden target still fails loudly at click time.
+export function findAndTag(arg) {
+  const a = arg || {};
+  const sels = a.selectors || [];
+  const marker = a.marker || 'data-ai-gw-pick';
+  const visible = (e) => {
+    if (!e || typeof e.getBoundingClientRect !== 'function') return true;
+    try {
+      const cs = (typeof window !== 'undefined' && window.getComputedStyle) ? window.getComputedStyle(e) : null;
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      const r = e.getBoundingClientRect();
+      return !(r && (r.width === 0 || r.height === 0));
+    } catch (err) { return true; }
+  };
+  let el = null;
+  for (let i = 0; i < sels.length; i++) {
+    let l = null;
+    try { l = document.querySelectorAll(sels[i]); } catch (e) { l = null; }
+    if (!l || !l.length) continue;
+    for (let k = l.length - 1; k >= 0; k--) {
+      if (visible(l[k])) { el = l[k]; break; }
+    }
+    if (!el) el = l[l.length - 1];
+    break;
+  }
+  if (!el) return { ok: false, selector: '' };
+  if (el.setAttribute) el.setAttribute(marker, '1');
+  const t = String((el.innerText != null ? el.innerText : el.textContent) || '').trim();
+  return { ok: true, selector: '[' + marker + '="1"]', text: t, role: (el.getAttribute && el.getAttribute('role')) || '' };
+}
+
+// Tag the i-th entry of the overlay option enumeration (same order pageProbe
+// reports), so Node can choose by text and then click by selector.
+export function tagIndexedOption(arg) {
+  const a = arg || {};
+  const sels = a.selectors || [];
+  const marker = a.marker || 'data-ai-gw-pick';
+  const index = Number(a.index || 0);
+  const out = [];
+  const seen = [];
+  for (let i = 0; i < sels.length; i++) {
+    let els = null;
+    try { els = document.querySelectorAll(sels[i]); } catch (e) { els = null; }
+    if (!els) continue;
+    for (let k = 0; k < els.length; k++) {
+      const e = els[k];
+      if (seen.indexOf(e) >= 0) continue;
+      seen.push(e);
+      out.push(e);
+    }
+  }
+  const el = out[index];
+  if (!el) return { ok: false, count: out.length };
+  if (el.setAttribute) el.setAttribute(marker, '1');
+  const t = String((el.innerText != null ? el.innerText : el.textContent) || '').trim();
+  return { ok: true, selector: '[' + marker + '="1"]', text: t, role: (el.getAttribute && el.getAttribute('role')) || '', count: out.length };
+}
+
+export function clearMarker(arg) {
+  const a = arg || {};
+  const marker = a.marker || 'data-ai-gw-pick';
+  let els = [];
+  try { els = document.querySelectorAll('[' + marker + ']'); } catch (e) { els = []; }
+  for (let i = 0; i < els.length; i++) {
+    try { els[i].removeAttribute(marker); } catch (e) {}
+  }
+  return { ok: true, cleared: els.length };
+}
+
+// Focus the editor and select everything currently in it, so a stray draft is
+// replaced instead of appended to.
+export function selectEditorContents(arg) {
+  const cfg = arg || {};
+  const sels = cfg.editor || [];
+  let editor = null;
+  for (let i = 0; i < sels.length; i++) {
+    let l = null;
+    try { l = document.querySelectorAll(sels[i]); } catch (e) { l = null; }
+    if (l && l.length) { editor = l[l.length - 1]; break; }
+  }
+  if (!editor) return { ok: false, reason: 'editor_missing' };
+  try { editor.focus(); } catch (e) {}
+  try {
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (sel && document.createRange) {
+      const r = document.createRange();
+      r.selectNodeContents(editor);
+      sel.removeAllRanges();
+      sel.addRange(r);
+      return { ok: true, via: 'range' };
+    }
+  } catch (e) {}
+  return { ok: false, reason: 'selection_unavailable' };
+}

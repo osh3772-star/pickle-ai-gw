@@ -1,0 +1,7 @@
+# Run-time state that must never be committed
+.run/
+out/
+*.partial.md
+.state*
+node_modules/
+.tmp/

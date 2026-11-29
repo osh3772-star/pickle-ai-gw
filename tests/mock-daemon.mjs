@@ -1,0 +1,469 @@
+#!/usr/bin/env node
+// ai-gw · tests/mock-daemon.mjs
+//
+// A stand-in for pickle-ultra's cdp-daemon that runs the gateway's *real*
+// scripts against a fake page instead of Chrome.
+//
+// Why not mock the adapter's Node half: the interesting logic (mode readback,
+// menu descent, prompt verification, completion detection) lives inside the
+// page script, and a Node-level stub would test nothing but its own stub. Here
+// the daemon executes the exact script the adapter builds — AsyncFunction with
+// `taskSpace` / `acquirePage`, same as the real daemon — and the page it hands
+// out models Gemini's DOM well enough to fail for the same reasons the real one
+// would.
+//
+// The scenario file (<state-dir>/.mock-scenario.json) selects the behaviour:
+//   auth: 'ok' | 'login' | 'signedout'
+//   model / reasoning: initial button state
+//   modeStuck: true        menu opens, choice does not stick
+//   reasoningStuck: true   model changes, reasoning does not
+//   modeVisible: false     no mode button at all
+//   streamMs: number       how long an answer "streams"
+//   stopForever: true      generation never ends (→ F-TIMEOUT)
+//   sendNoop: true         the send button does nothing (→ send_not_observed)
+//   answer: tree spec      what the assistant answer contains
+//
+// The same file doubles as the "browser" state: keep-alive/tab reuse is visible
+// because page state survives between runs until finish() closes the tab.
+
+import { createServer } from 'node:net';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import vm from 'node:vm';
+import { el, textNode, append, makeDocument, selectAll, walkElements } from './fake-dom.mjs';
+
+const stateDir = process.argv[2];
+if (!stateDir) {
+  console.error('usage: mock-daemon.mjs <state-dir>');
+  process.exit(2);
+}
+const sockPath = join(stateDir, 'cdp-daemon.sock');
+const sc = JSON.parse(readFileSync(join(stateDir, '.mock-scenario.json'), 'utf8'));
+
+const DEFAULT_MODELS = ['3 Flash\n빠른 응답', '2.5 Pro\n복잡한 작업', '4 Neon\n가장 강력한 사고'];
+const DEFAULT_LEVELS = ['높음\n깊은 사고', '보통\n균형', '낮음\n빠른 응답'];
+
+// 2026-11 UI (`ui: 'v2'`): the pill paints only the model *name* ("Neon"), the
+// version lives on the menu row ("4 Neon"), the level lives in a 사고 수준
+// submenu, the current pick is marked with a `selected` class, and choosing a
+// model closes the popover (so reaching the level means reopening it).
+const V2_MODELS = [
+  { text: '자동 모드\n사용자의 요구에 맞게 조정', model: '' },
+  { text: '일상생활 지원\n4 Hydrogen', model: '4 Hydrogen' },
+  { text: '심층 분석\n4 Neon\n신규', model: '4 Neon', selected: 'selected' },
+  { text: '코드 및 복잡한 작업\n4 카본', model: '4 Carbon' },
+];
+const V2_LEVELS = [
+  { text: '낮음\n속도 및 효율성', level: '낮음' },
+  { text: '보통\n균형 잡힌 깊이', level: '보통' },
+  { text: '높음\n매우 철저함', level: '높음' },
+];
+
+const DEFAULT_ANSWER = {
+  t: 'div',
+  a: { class: 'markdown' },
+  c: [
+    { t: 'h2', c: [{ t: '#text', v: '핵심 요약' }] },
+    {
+      t: 'p',
+      c: [
+        { t: '#text', v: '이 답변은 ' },
+        { t: 'strong', c: [{ t: '#text', v: '테스트' }] },
+        { t: '#text', v: '용입니다.' },
+      ],
+    },
+    {
+      t: 'ul',
+      c: [
+        { t: 'li', c: [{ t: '#text', v: '첫 항목' }] },
+        {
+          t: 'li',
+          c: [
+            { t: '#text', v: '둘째 항목' },
+            { t: 'ul', c: [{ t: 'li', c: [{ t: '#text', v: '중첩' }] }] },
+          ],
+        },
+      ],
+    },
+    { t: 'pre', c: [{ t: 'code', a: { class: 'language-js' }, c: [{ t: '#text', v: 'const a = 1;\nconsole.log(a);\n' }] }] },
+    {
+      t: 'table',
+      c: [
+        { t: 'thead', c: [{ t: 'tr', c: [{ t: 'th', c: [{ t: '#text', v: '항목' }] }, { t: 'th', c: [{ t: '#text', v: '값' }] }] }] },
+        { t: 'tbody', c: [{ t: 'tr', c: [{ t: 'td', c: [{ t: '#text', v: 'a' }] }, { t: 'td', c: [{ t: '#text', v: '1' }] }] }] },
+      ],
+    },
+    { t: 'blockquote', c: [{ t: 'p', c: [{ t: '#text', v: '인용문' }] }] },
+    { t: 'p', c: [{ t: 'a', a: { href: 'https://example.com/x' }, c: [{ t: '#text', v: '링크' }] }] },
+  ],
+};
+
+function firstLine(s) {
+  return String(s || '').split('\n').map((x) => x.trim()).filter(Boolean)[0] || '';
+}
+
+function newPageState() {
+  const p = {
+    url: 'about:blank',
+    model: sc.model || '4 Neon',
+    reasoning: sc.reasoning || '높음',
+    modeVisible: sc.modeVisible !== false,
+    editorVisible: sc.editorVisible !== false,
+    menu: null,
+    editor: '',
+    focusEditor: false,
+    selectionAll: false,
+    picks: new Set(),
+    turns: 0,
+    prompt: '',
+    generatingUntil: 0,
+  };
+  if (sc.auth === 'login') {
+    p.url = 'https://accounts.google.com/signin/v2/identifier?continue=https%3A%2F%2Fgemini.google.com%2Fapp';
+    p.editorVisible = false;
+    p.modeVisible = false;
+  } else if (sc.auth === 'signedout') {
+    p.editorVisible = false;
+    p.modeVisible = false;
+  }
+  return p;
+}
+
+function sendPrompt(state) {
+  if (sc.sendNoop) return;
+  if (!String(state.editor || '').trim()) return;
+  state.turns += 1;
+  state.prompt = state.editor;
+  state.editor = '';
+  state.selectionAll = false;
+  state.generatingUntil = sc.stopForever ? Date.now() + 3600 * 1000 : Date.now() + Number(sc.streamMs != null ? sc.streamMs : 250);
+  // What the page actually received — lets a test prove that a long prompt
+  // arrived intact through chunked insertion, not just that a send happened.
+  try { writeFileSync(join(stateDir, '.mock-last-prompt'), state.prompt); } catch {}
+}
+
+function onClick(node, state) {
+  const role = (node.meta && node.meta.role) || '';
+  if (role === 'mode') {
+    if (!sc.modeLocked) state.menu = 'models';
+    return;
+  }
+  if (role === 'model-option') {
+    if (sc.modeStuck) { state.menu = null; return; }
+    state.model = node.meta.model || firstLine(node.meta.text);
+    // The current UI closes the picker as soon as a model is chosen.
+    state.menu = sc.ui === 'v2' ? null : (sc.noReasoningMenu ? null : 'reasoning');
+    return;
+  }
+  if (role === 'reasoning-option') {
+    if (sc.reasoningStuck) { state.menu = null; return; }
+    state.reasoning = node.meta.level || firstLine(node.meta.text);
+    state.menu = null;
+    return;
+  }
+  if (role === 'level-entry') { state.menu = 'reasoning'; return; }
+  if (role === 'send') { sendPrompt(state); return; }
+  if (role === 'newchat') { state.turns = 0; state.prompt = ''; state.menu = null; return; }
+  if (role === 'stop') return;
+}
+
+function appendSpec(parent, spec) {
+  if (!spec) return;
+  if (spec.t === '#text') { append(parent, textNode(spec.v)); return; }
+  const node = el(spec.t, spec.a || {});
+  for (const c of spec.c || []) appendSpec(node, c);
+  append(parent, node);
+}
+
+function buildBody(state) {
+  const body = el('body');
+
+  if (state.modeVisible && sc.ui === 'v2') {
+    const disp = String(state.model || '').replace(/^\s*\d+(?:\.\d+)?\s*/, '') || state.model;
+    const btn = el(
+      'button',
+      { 'aria-label': `모드 선택 도구 열기, 현재 ${disp} ${state.reasoning} 모드 사용 중`, title: 'mode' },
+      [textNode(disp + '\n' + state.reasoning)],
+      { role: 'mode' }
+    );
+    append(body, el('bard-mode-switcher', {}, [el('div', { class: 'pill-ui-logo-container' }, [btn])]));
+  } else if (state.modeVisible) {
+    const btn = el(
+      'button',
+      { 'aria-label': `현재 ${state.model} ${state.reasoning} 모드 사용 중`, title: `${state.model} ${state.reasoning}` },
+      [textNode(state.model + '\n' + state.reasoning)],
+      { role: 'mode' }
+    );
+    append(body, el('bard-mode-switcher', {}, [btn]));
+  }
+
+  if (state.editorVisible) {
+    const editor = el(
+      'div',
+      { class: 'ql-editor', contenteditable: 'true', role: 'textbox', 'aria-label': '메시지 입력' },
+      state.editor ? [textNode(state.editor)] : [],
+      { role: 'editor', onFocus: (n) => { state.focusEditor = true; state.selectionAll = false; } }
+    );
+    append(body, el('rich-textarea', {}, [editor]));
+    append(body, el('button', { class: 'send-button', 'aria-label': '메시지 보내기' }, [textNode('보내기')], { role: 'send' }));
+  } else if (sc.auth === 'signedout' || sc.auth === 'login') {
+    append(body, el('a', { href: 'https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app' }, [textNode('로그인')]));
+    append(body, el('p', {}, [textNode('로그인이 필요합니다')]));
+  }
+
+  if (Date.now() < state.generatingUntil) {
+    append(body, el('button', { 'aria-label': '응답 생성 중지' }, [textNode('중지')], { role: 'stop' }));
+  }
+
+  for (let i = 0; i < state.turns; i++) {
+    const content = el('message-content', { class: 'model-response-text markdown' });
+    appendSpec(content, sc.answer || DEFAULT_ANSWER);
+    if (i === state.turns - 1 && Date.now() < state.generatingUntil) {
+      append(content, el('p', {}, [textNode('▍')]));
+    }
+    append(body, el('model-response', {}, [content]));
+  }
+
+  if (state.menu === 'models' && sc.ui === 'v2') {
+    const menu = el('gem-menu', { role: 'menu' });
+    for (const m of sc.modelsV2 || V2_MODELS) {
+      const on = m.model && m.model === state.model;
+      append(menu, el('gem-menu-item', { role: 'menuitemradio', class: on ? 'selected' : '' }, [textNode(m.text)], { role: 'model-option', text: m.text, model: m.model }));
+    }
+    append(menu, el('gem-menu-item', { role: 'menuitem' }, [textNode('사고 수준')], { role: 'level-entry' }));
+    // Closed submenu rows stay in the DOM in this UI, painted as one line and
+    // carrying the current pick — they must never be clicked.
+    const sub = el('gem-menu', {});
+    for (const lv of sc.levelsV2 || V2_LEVELS) {
+      const on = lv.level === state.reasoning;
+      append(sub, el('gem-menu-item', { role: 'menuitemradio', class: on ? 'selected' : '', hidden: '' }, [textNode(' ' + lv.text.replace(/\n/g, ' '))], { role: 'reasoning-option', text: lv.text, level: lv.level }));
+    }
+    append(menu, sub);
+    append(body, el('div', { class: 'popover-menu' }, [el('div', { class: 'cdk-overlay-pane' }, [menu])]));
+  } else if (state.menu === 'reasoning' && sc.ui === 'v2') {
+    const menu = el('gem-menu', { role: 'menu' });
+    for (const lv of sc.levelsV2 || V2_LEVELS) {
+      const on = lv.level === state.reasoning;
+      append(menu, el('gem-menu-item', { role: 'menuitemradio', class: on ? 'selected' : '' }, [textNode(lv.text)], { role: 'reasoning-option', text: lv.text, level: lv.level }));
+    }
+    append(body, el('div', { class: 'submenu-container' }, [el('div', { class: 'cdk-overlay-pane' }, [menu])]));
+  } else if (state.menu === 'models') {
+    const menu = el('div', { role: 'menu' });
+    for (const m of sc.models || DEFAULT_MODELS) {
+      append(menu, el('button', { role: 'menuitemradio' }, [textNode(m)], { role: 'model-option', text: m }));
+    }
+    append(body, el('cdk-overlay-container', {}, [menu]));
+  } else if (state.menu === 'reasoning') {
+    const menu = el('div', { role: 'menu' });
+    for (const lv of sc.levels || DEFAULT_LEVELS) {
+      append(menu, el('button', { role: 'menuitemradio' }, [textNode(lv)], { role: 'reasoning-option', text: lv }));
+    }
+    append(body, el('cdk-overlay-container', {}, [menu]));
+  }
+
+  return body;
+}
+
+// A real DOM keeps an attribute set by a page script until something removes
+// it; this fake rebuilds its document on every access, so the adapter's
+// "tag the element, click that tag" step would lose its target. Recording the
+// tag by structural path and re-applying it on rebuild keeps the same
+// observable behaviour (and keeps the tag-then-click contract honest).
+function decorate(body, state) {
+  const map = new Map();
+  const walk = (node, path) => {
+    node.childNodes.forEach((c, i) => {
+      if (c.nodeType !== 1) return;
+      const p = path + '/' + i;
+      map.set(p, c);
+      walk(c, p);
+    });
+  };
+  walk(body, '');
+  for (const [p, node] of map) {
+    const origSet = node.setAttribute.bind(node);
+    const origRemove = node.removeAttribute.bind(node);
+    node.setAttribute = (n, v) => {
+      origSet(n, v);
+      if (String(n).indexOf('data-ai-gw') === 0) state.picks.add(p);
+    };
+    node.removeAttribute = (n) => {
+      origRemove(n);
+      if (String(n).indexOf('data-ai-gw') === 0) state.picks.delete(p);
+    };
+  }
+  for (const p of state.picks) {
+    const node = map.get(p);
+    if (node) node._attrs['data-ai-gw-pick'] = '1';
+  }
+  return body;
+}
+
+class FakePage {
+  constructor(state, label) {
+    this.state = state;
+    this.label = label;
+  }
+  doc() {
+    return makeDocument(decorate(buildBody(this.state), this.state), { url: this.state.url, title: 'Gemini' });
+  }
+  async goto(url) {
+    // A signed-out profile is redirected by Google, not by us.
+    if (sc.auth === 'login') {
+      this.state.url = 'https://accounts.google.com/signin/v2/identifier?continue=https%3A%2F%2Fgemini.google.com%2Fapp';
+    } else if (sc.gotoUrl) {
+      this.state.url = sc.gotoUrl;
+    } else {
+      this.state.url = String(url);
+    }
+    this.state.menu = null;
+    return { url: this.state.url };
+  }
+  async evaluate(fnOrExpr, arg) {
+    const doc = this.doc();
+    const state = this.state;
+    const win = {
+      getSelection() {
+        return {
+          removeAllRanges() { state.selectionAll = false; },
+          addRange() { state.selectionAll = true; },
+        };
+      },
+    };
+    const sandbox = {
+      document: doc,
+      location: doc.location,
+      window: win,
+      navigator: { userAgent: 'ai-gw-mock' },
+      console: { log() {}, warn() {}, error() {}, info() {} },
+      JSON, Math, Date, String, Number, Boolean, Array, Object, RegExp, Promise,
+      setTimeout, clearTimeout, parseInt, parseFloat, Error, encodeURIComponent, decodeURIComponent,
+    };
+    let expr;
+    if (typeof fnOrExpr === 'function') expr = `(${fnOrExpr.toString()})(${arg === undefined ? '' : JSON.stringify(arg)})`;
+    else expr = String(fnOrExpr);
+    return vm.runInNewContext(expr, sandbox, { timeout: 10000 });
+  }
+  async click(ref) {
+    const doc = this.doc();
+    const els = selectAll(doc.body, ref);
+    if (!els.length) throw new Error('element_not_found: ' + ref);
+    const node = els[0];
+    onClick(node, this.state);
+    return { clicked: ref, ack: 'ok' };
+  }
+  async focus(ref) {
+    const doc = this.doc();
+    const els = selectAll(doc.body, ref);
+    if (!els.length) throw new Error('element_not_found: ' + ref);
+    els[0].focus();
+    return { focused: ref };
+  }
+  async type(ref, text, opts = {}) {
+    await this.focus(ref);
+    if (opts && opts.clear) this.state.editor = '';
+    this.state.editor += String(text);
+    return { chars: String(text).length };
+  }
+  async typeText(text) {
+    if (!this.state.focusEditor) throw new Error('typeText: nothing focused');
+    this.state.editor += String(text);
+    return { chars: String(text).length };
+  }
+  async press(key) {
+    if (key === 'Escape') { this.state.menu = null; return { pressed: key }; }
+    if (key === 'Backspace') {
+      if (this.state.selectionAll) this.state.editor = '';
+      return { pressed: key };
+    }
+    return { pressed: key };
+  }
+  async docState() { return { url: this.state.url, loaderId: 'mock-' + this.state.turns }; }
+  async snapshot() { return ''; }
+  async close() {}
+}
+
+// Shift+Enter is a line break (modifiers 8), plain Enter sends — same rule the
+// adapter relies on for its line-by-line fallback.
+const origPress = FakePage.prototype.press;
+FakePage.prototype.press = async function press(key, modifiers) {
+  if (key === 'Enter') {
+    if (Number(modifiers) === 8) { this.state.editor += '\n'; return { pressed: key, shift: 1 }; }
+    if (String(this.state.editor || '').trim()) { sendPrompt(this.state); return { pressed: key, sent: 1 }; }
+    return { pressed: key };
+  }
+  return origPress.call(this, key, modifiers);
+};
+
+const pages = new Map();
+function getPage(label) {
+  const key = String(label || 'main');
+  if (!pages.has(key)) pages.set(key, newPageState());
+  return pages.get(key);
+}
+
+const space = {
+  id: 1,
+  name: 'mock-space',
+  async acquirePage(label) {
+    const key = String(label || 'main');
+    return new FakePage(getPage(key), key);
+  },
+  async newPage(label) { return this.acquirePage(label); },
+  async pages() { return []; },
+  async finish({ keep = [] } = {}) {
+    const keepLabels = new Set((keep || []).map((p) => (p && p.label) || p));
+    for (const label of [...pages.keys()]) {
+      if (!keepLabels.has(label)) pages.delete(label);
+    }
+    return {};
+  },
+};
+
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+
+const server = createServer((sock) => {
+  let buf = '';
+  let handled = false;
+  sock.on('data', async (chunk) => {
+    buf += chunk.toString('utf8');
+    const nl = buf.indexOf('\n');
+    if (nl < 0 || handled) return;
+    handled = true;
+    let msg;
+    try { msg = JSON.parse(buf.slice(0, nl)); } catch { sock.end(); return; }
+    const emit = (type, text) => { try { sock.write(JSON.stringify({ type, text }) + '\n'); } catch {} };
+    const done = (code) => { try { sock.write(JSON.stringify({ type: 'done', code }) + '\n'); sock.end(); } catch {} };
+
+    if (msg.type === 'run') {
+      const con = {
+        log: (...a) => emit('out', a.map((x) => String(x)).join(' ') + '\n'),
+        info: (...a) => emit('out', a.map((x) => String(x)).join(' ') + '\n'),
+        warn: (...a) => emit('err', a.map((x) => String(x)).join(' ') + '\n'),
+        error: (...a) => emit('err', a.map((x) => String(x)).join(' ') + '\n'),
+      };
+      try {
+        const fn = new AsyncFunction('taskSpace', 'claimTaskSpace', 'console', msg.script || '');
+        await fn(async () => space, async () => space, con);
+        done(0);
+      } catch (e) {
+        emit('err', 'mock-daemon: ' + String((e && e.stack) || e).slice(0, 2000) + '\n');
+        done(1);
+      }
+    } else if (msg.type === 'status') {
+      emit('out', JSON.stringify({ daemon: 'up', pid: process.pid, chrome: 'up', port: 0, profile: '(mock)', pages: pages.size }) + '\n');
+      done(0);
+    } else if (msg.type === 'stop') {
+      done(0);
+      server.close(() => process.exit(0));
+    } else {
+      done(1);
+    }
+  });
+  sock.on('error', () => {});
+});
+
+try { rmSync(sockPath, { force: true }); } catch {}
+server.listen(sockPath, () => {
+  process.stdout.write('mock-daemon ready ' + sockPath + '\n');
+});

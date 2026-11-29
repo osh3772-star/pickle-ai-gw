@@ -1,0 +1,969 @@
+// ai-gw · adapters/gemini.mjs
+//
+// Adapter #1: Google Gemini on the web, pinned to a specific model + reasoning
+// level before every prompt.
+//
+// The safety property this file exists for: a prompt must never be sent on a
+// mode the operator did not ask for. Gemini's UI silently keeps whatever mode
+// the last session ended in, so "the prompt went through" is not the same as
+// "the prompt went through on 4 Neon · 높음". Every run therefore reads the mode
+// button, compares it, resets it through the menu when it differs, reads it
+// back, and only then types. If the readback never matches, the run ends as
+// F-MODEL with what was actually seen — no prompt is sent.
+//
+// Selector policy: each logical target has an ordered list, because the web app
+// is a moving target (bard-mode-switcher today, something else tomorrow). A
+// missing selector is reported with what *was* found rather than as a generic
+// timeout, so the live verification step (README §Live check) can be done in
+// minutes.
+
+import { ProviderAdapter } from './base.mjs';
+import { STATUS, ContractError, fail, sleep } from '../lib/contract.mjs';
+import {
+  parseModeLabel,
+  modeMatches,
+  isModelOption,
+  isReasoningOption,
+  parseReasoningOption,
+  looksLikeModel,
+  normalizeReasoning,
+  formatMode,
+  DEFAULT_MODEL,
+  DEFAULT_REASONING,
+} from '../lib/gemini-mode.mjs';
+import { treeToMarkdown, serializeResponse, DEFAULT_SKIP_CLASSES, DEFAULT_SKIP_LABELS, DEFAULT_SKIP_TAGS } from '../lib/dom2md.mjs';
+import { pageProbe, pageReasoningLevel, pageIsModelOption, findAndTag, tagIndexedOption, clearMarker, selectEditorContents } from './gemini-page.mjs';
+
+export const GEMINI_CFG = {
+  modeButton: [
+    'bard-mode-switcher button',
+    'bard-mode-switcher [role="button"]',
+    // 2026-11 UI: aria-label is "모드 선택 도구 열기, 현재 Neon 높음 모드 사용 중".
+    // The old loose `[aria-label*="모델"]` also matched a conversation row's
+    // "… 모델 문의 옵션 더보기" button in the sidebar, which is how a missing
+    // pill used to be read as a mode button with gibberish text.
+    'button[aria-label*="모드 선택"]',
+    'button[aria-label*="모델 선택"]',
+    'button[aria-label*="mode picker" i]',
+    'gem-mode-picker button',
+    'bard-mode-switcher',
+  ],
+  editor: [
+    'rich-textarea .ql-editor[contenteditable="true"]',
+    'rich-textarea textarea',
+    'div[contenteditable="true"][role="textbox"]',
+    'textarea[aria-label*="메시지"]',
+    'textarea[aria-label*="prompt" i]',
+  ],
+  send: [
+    'button.send-button',
+    'button[aria-label*="보내기"]',
+    'button[aria-label*="Send"]',
+    'button[mattooltip*="보내기"]',
+  ],
+  stop: [
+    'button[aria-label*="중지"]',
+    'button[aria-label*="Stop"]',
+    'button.stop-icon',
+    'button[aria-label*="생성 중지"]',
+  ],
+  signIn: [
+    'a[href*="ServiceLogin"]',
+    'a[href*="accounts.google.com/signin"]',
+    'a[href*="accounts.google.com/v3/signin"]',
+    'a[href*="/signin/v2"]',
+    'button[aria-label="로그인"]',
+    'a[aria-label="로그인"]',
+  ],
+  turns: ['model-response', 'message-content.model-response-text', '.model-response-text'],
+  optionSelectors: [
+    // 2026-11 UI: the picker is a `gem-menu` popover inside bard-mode-switcher
+    // (not the app-wide .cdk-overlay-container), and "사고 수준" opens a second
+    // `gem-menu` submenu whose rows stay in the DOM while it is closed.
+    'gem-menu [role="menuitemradio"]',
+    'gem-menu [role="menuitem"]',
+    '[data-ai-gw-menu] [role="menuitemradio"]',
+    'cdk-overlay-container [role="menuitemradio"]',
+    '.cdk-overlay-container [role="menuitemradio"]',
+    'cdk-overlay-container [role="menuitem"]',
+    'cdk-overlay-container [role="option"]',
+    '.cdk-overlay-container [role="option"]',
+    'gem-mode-picker [role="menuitemradio"]',
+    'gem-mode-picker button',
+    'mat-menu [role="menuitem"]',
+    'mat-option',
+  ],
+  newChat: [
+    'button[aria-label*="새 채팅"]',
+    'a[aria-label*="새 채팅"]',
+    'button[aria-label*="New chat" i]',
+  ],
+  response: [
+    'model-response message-content .markdown',
+    'model-response .markdown',
+    'message-content.model-response-text',
+    'model-response message-content',
+    '.model-response-text',
+    'model-response',
+  ],
+  marker: 'data-ai-gw-pick',
+};
+
+function num(envName, dflt) {
+  const v = Number(process.env[envName]);
+  return Number.isFinite(v) && v >= 0 ? v : dflt;
+}
+
+export function authLike(facts) {
+  if (!facts) return false;
+  const url = String(facts.url || '');
+  if (/^https?:\/\/accounts\.google\.com\//.test(url)) return true;
+  if (/\/signin(\/|$|\?)/i.test(url) && !/gemini\.google\.com/.test(url)) return true;
+  if (/consent\.google\.com/.test(url)) return true;
+  // A sign-in link only means "signed out" when the app itself is absent — a
+  // signed-in page can still carry an accounts.google.com link (account menu).
+  if (facts.signIn && !facts.editor) return true;
+  if (!facts.editor && /로그인이 필요|다시 로그인|Sign in to continue|로그인하고/i.test(String(facts.bodyText || ''))) return true;
+  return false;
+}
+
+function normPromptText(s) {
+  return String(s || '').replace(/\u00a0/g, ' ').replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
+}
+
+export function comparePrompt(expected, got) {
+  const a = normPromptText(expected);
+  const b = normPromptText(got);
+  if (!a) return { ok: false, reason: 'empty_prompt', ratio: 0 };
+  const ratio = b.length / a.length;
+  const tail = a.slice(-30);
+  const tailOk = b.endsWith(tail);
+  if (a === b) return { ok: true, ratio, exact: true };
+  const ok = ratio >= 0.97 && ratio <= 1.03 && tailOk;
+  return { ok, ratio, tail_ok: tailOk, exact: false };
+}
+
+// Did a click fail because the element was rebuilt under us (the picker
+// re-renders and closes with an animation), rather than because the choice was
+// wrong? Retryable after re-reading the menu; anything else is a real error.
+function staleClick(e) {
+  if (!(e instanceof ContractError)) return false;
+  const err = String((e.detail && e.detail.error) || '');
+  return /element_not_found|not on the page|stale/i.test(err);
+}
+
+export function chunkText(text, size = 1800) {
+  const s = String(text ?? '');
+  if (!s.length) return [];
+  const out = [];
+  for (let i = 0; i < s.length; i += size) out.push(s.slice(i, i + size));
+  return out;
+}
+
+export class GeminiAdapter extends ProviderAdapter {
+  static id = 'gemini';
+  static label = 'Google Gemini (web)';
+  static state = 'implemented';
+  static appUrl = 'https://gemini.google.com/app';
+
+  constructor(ctx) {
+    super(ctx);
+    this.cfg = { ...GEMINI_CFG };
+    this.pollMs = num('AI_GW_POLL_MS', 700);
+    this.stableMs = num('AI_GW_STABLE_MS', 1500);
+    this.appSettleMs = num('AI_GW_APP_SETTLE_MS', 1000);
+    this.appWaitMs = num('AI_GW_APP_WAIT_MS', 20000);
+    this.menuWaitMs = num('AI_GW_MENU_MS', 2500);
+    this.sendWaitMs = num('AI_GW_SEND_MS', 10000);
+    this.modeAttempts = Math.max(1, num('AI_GW_MODE_ATTEMPTS', 3));
+    this.chunkSize = Math.max(200, num('AI_GW_CHUNK', 1800));
+    this.strictVersion = String(process.env.AI_GW_STRICT_VERSION ?? '1') !== '0';
+  }
+
+  // ---------------------------------------------------------------- page ops
+  bodyProbe() {
+    return `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __pageProbe = ${pageProbe.toString()};
+const __facts = await __page.evaluate(__pageProbe, __cfg);
+__aiGwEmit({ ok: true, facts: __facts });
+`;
+  }
+
+  async probe(phaseName = 'probe') {
+    const r = await this.phase(phaseName, this.bodyProbe());
+    if (!r.facts) fail(STATUS.JS, 'probe_empty', { phase: phaseName });
+    return r.facts;
+  }
+
+  async goto(url) {
+    const body = `
+try { await __page.goto(${JSON.stringify(url)}); __aiGwEmit({ ok: true }); }
+catch (e) { __aiGwEmit({ ok: false, error: String((e && e.message) || e).slice(0, 300) }); }
+`;
+    const r = await this.phase('goto', body, { timeoutMs: Math.min(45000, Math.max(5000, this.ctx.deadline - Date.now())) });
+    if (!r.ok) fail(STATUS.NET, 'navigation_failed', { url, error: r.error || '' });
+    return r;
+  }
+
+  async pressEscape() {
+    const body = `
+try { await __page.press('Escape'); __aiGwEmit({ ok: true }); }
+catch (e) { __aiGwEmit({ ok: false, error: String((e && e.message) || e) }); }
+`;
+    return this.phase('escape', body);
+  }
+
+  async press(key) {
+    const body = `
+try { await __page.press(${JSON.stringify(key)}); __aiGwEmit({ ok: true }); }
+catch (e) { __aiGwEmit({ ok: false, error: String((e && e.message) || e) }); }
+`;
+    return this.phase('press:' + key, body);
+  }
+
+  async clickTagged(selector, phaseName) {
+    const body = `
+try {
+  const __r = await __page.click(${JSON.stringify(selector)});
+  __aiGwEmit({ ok: true, clicked: (__r && __r.clicked) || '', ack: (__r && __r.ack) || '' });
+} catch (e) {
+  __aiGwEmit({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
+}
+`;
+    const r = await this.phase(phaseName, body);
+    if (!r.ok) fail(STATUS.JS, 'click_failed', { phase: phaseName, selector, error: r.error || '' });
+    return r;
+  }
+
+  // Tag "the last element matching these selectors" and click it.
+  async findTagClick(selectors, phaseName) {
+    // Exact target already resolved by text/selector, so a guard refusal
+    // (`click_blocked: hidden hit=mat-icon`) is a painting artifact on the way
+    // to the element the caller asked for, and `force` is the documented way
+    // through it. The forced click is reported, never silent.
+    const body = `
+const __findAndTag = ${findAndTag.toString()};
+const __clearMarker = ${clearMarker.toString()};
+const __cfg = ${this.cfgJson(this.cfg)};
+await __page.evaluate(__clearMarker, { marker: __cfg.marker });
+const __r = await __page.evaluate(__findAndTag, { selectors: ${JSON.stringify(selectors)}, marker: __cfg.marker });
+if (!__r.ok) { __aiGwEmit({ ok: false, reason: 'not_found' }); }
+else {
+  try {
+    let __forced = '';
+    let __c = null;
+    try { __c = await __page.click(__r.selector); }
+    catch (e) {
+      const __m = String((e && e.message) || e);
+      if (!/click_blocked|not_visible|no_box/.test(__m)) throw e;
+      __forced = __m.slice(0, 120);
+      __c = await __page.click(__r.selector, { force: true });
+    }
+    __aiGwEmit({ ok: true, text: __r.text, clicked: (__c && __c.clicked) || '', ack: (__c && __c.ack) || '', forced: __forced });
+  } catch (e) {
+    __aiGwEmit({ ok: false, reason: 'click_failed', text: __r.text, error: String((e && e.message) || e).slice(0, 300) });
+  }
+}
+`;
+    return this.phase(phaseName, body);
+  }
+
+  async tagOption(index, phaseName = 'tag_option') {
+    const body = `
+const __tagIndexedOption = ${tagIndexedOption.toString()};
+const __clearMarker = ${clearMarker.toString()};
+const __cfg = ${this.cfgJson(this.cfg)};
+await __page.evaluate(__clearMarker, { marker: __cfg.marker });
+const __r = await __page.evaluate(__tagIndexedOption, { selectors: __cfg.optionSelectors, marker: __cfg.marker, index: ${Number(index) || 0} });
+__aiGwEmit({ ok: !!__r.ok, selector: __r.selector || '', text: __r.text || '', count: __r.count || 0 });
+`;
+    return this.phase(phaseName, body);
+  }
+
+  async clearPick() {
+    const body = `
+const __clearMarker = ${clearMarker.toString()};
+const __cfg = ${this.cfgJson(this.cfg)};
+const __r = await __page.evaluate(__clearMarker, { marker: __cfg.marker });
+__aiGwEmit({ ok: true, cleared: __r.cleared });
+`;
+    return this.phase('clear_pick', body);
+  }
+
+  // The app shell renders well after the document loads (a 1s settle is not
+  // enough on a cold profile). Waiting for the composer — or for an explicit
+  // sign-in signal — is what separates "signed out" from "not painted yet":
+  // without this, a slow load is reported as a missing app.
+  async waitForApp() {
+    const budget = Math.min(this.appWaitMs, Math.max(3000, this.ctx.deadline - Date.now()));
+    const r = await this.waitInPage('app_wait', 'app', budget);
+    const facts = r.facts;
+    this.ctx.log({ level: 'debug', msg: 'app_wait', polls: r.polls || 0, url: facts.url, editor: !!facts.editor, mode: !!facts.mode, signIn: !!facts.signIn });
+    return facts;
+  }
+
+  // ---------------------------------------------------------------- 1. auth
+  async checkAuth() {
+    let facts = await this.probe('auth_probe');
+    let reused = 0;
+    const onApp = /^https:\/\/gemini\.google\.com\//.test(String(facts.url || ''));
+    if (!(onApp && (facts.editor || facts.mode))) {
+      await this.goto(GeminiAdapter.appUrl);
+      if (this.appSettleMs > 0) await sleep(this.appSettleMs);
+      facts = await this.waitForApp();
+    } else {
+      reused = 1;
+    }
+
+    const base = {
+      url: facts.url,
+      title: facts.title,
+      reused,
+      mode_text: facts.mode ? facts.mode.text : '',
+      mode_aria: facts.mode ? facts.mode.aria : '',
+      editor: !!facts.editor,
+      sign_in: !!facts.signIn,
+    };
+
+    if (authLike(facts)) {
+      fail(STATUS.AUTH, 'login_required', { ...base, body: String(facts.bodyText || '').slice(0, 160) });
+    }
+    if (!facts.editor) {
+      fail(STATUS.JS, 'app_shell_missing', { ...base, body: String(facts.bodyText || '').slice(0, 160), waited_ms: this.appWaitMs });
+    }
+    return base;
+  }
+
+  // ------------------------------------------------------- 2. model/mode pin
+  // The label is the button's own text/aria/title. The surrounding container
+  // is recorded for diagnostics only: matching on it could pick up a *menu's*
+  // level words and report a mode the page is not actually in.
+  labelOf(mode) {
+    if (!mode) return '';
+    return [mode.text, mode.aria, mode.title].filter(Boolean).join(' ');
+  }
+
+  seenOf(facts) {
+    const m = facts && facts.mode;
+    if (!m) return '';
+    return String(m.text || '').replace(/\s+/g, ' ').slice(0, 120);
+  }
+
+  async readMode(phaseName) {
+    const facts = await this.probe(phaseName);
+    return { facts, label: this.labelOf(facts.mode), parsed: parseModeLabel(this.labelOf(facts.mode)) };
+  }
+
+  // One page-side poll instead of a phase per sample.
+  //
+  // Every acquirePage makes the daemon stop whatever the tab is still loading
+  // ("leave no half-finished navigation behind for this call"), so a Node-side
+  // poll loop aborts the app's own lazy chunks and data on every sample: the
+  // shell paints, the transcript never arrives, and the mode pill may never
+  // render at all (measured 2026-11-29 — the same page, polled from inside,
+  // rendered everything). Polling inside the page keeps one document alive.
+  async waitInPage(phaseName, until, timeoutMs) {
+    const budget = Math.max(1000, Number(timeoutMs) || 1000);
+    const body = `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __pageProbe = ${pageProbe.toString()};
+const __parseLevel = ${pageReasoningLevel.toString()};
+const __until = ${JSON.stringify(String(until))};
+const __deadline = Date.now() + ${budget};
+let __facts = await __page.evaluate(__pageProbe, __cfg);
+let __polls = 0;
+while (true) {
+  const __opts = (__facts.options || []).filter((o) => o.vis !== false);
+  const __ok = __until === 'app' ? !!(__facts.editor && __facts.mode)
+    : __until === 'mode' ? !!__facts.mode
+    : __until === 'menu' ? __opts.length > 0
+    : __until === 'level' ? __opts.some((o) => __parseLevel(o.text))
+    : __until === 'selection' ? __opts.some((o) => o.sel && !__parseLevel(o.text))
+    : false;
+  if (__ok || Date.now() >= __deadline) break;
+  await new Promise((r) => setTimeout(r, 300));
+  __facts = await __page.evaluate(__pageProbe, __cfg);
+  __polls++;
+}
+__aiGwEmit({ ok: true, facts: __facts, polls: __polls });
+`;
+    const r = await this.phase(phaseName, body, { timeoutMs: Math.min(120000, budget + 8000) });
+    if (!r.facts) fail(STATUS.JS, 'probe_empty', { phase: phaseName });
+    return r;
+  }
+
+  async waitForOptions() {
+    const r = await this.waitInPage('mode_menu_wait', 'menu', this.menuWaitMs);
+    return r.facts || { options: [] };
+  }
+
+  // The 사고 수준 submenu is a second layer: its rows are already in the DOM
+  // (hidden) before it opens, so "some option exists" is not evidence that the
+  // level rows can be clicked. Wait for *visible* level rows specifically.
+  async waitLevelOptions(timeoutMs) {
+    const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : this.menuWaitMs;
+    const r = await this.waitInPage('mode_level_wait', 'level', budget);
+    return { facts: r.facts || { options: [] }, levels: this.visibleOpts(r.facts).filter((o) => parseReasoningOption(o.text)) };
+  }
+
+  // Rows that exist but are not painted (the closed 사고 수준 submenu keeps its
+  // rows in the DOM) cannot be clicked, so they are never chosen from.
+  visibleOpts(facts) {
+    const list = (facts && facts.options) || [];
+    return list.filter((o) => o && o.vis !== false);
+  }
+
+  // The pill paints a little after the composer does on a cold profile; asking
+  // for the mode button too early is what makes a slow load look like a UI
+  // change (F-MODEL/mode_button_missing).
+  async waitForModeButton(budgetMs) {
+    const budget = Number(budgetMs) > 0 ? Number(budgetMs) : this.appWaitMs;
+    const left = Math.max(1000, this.ctx.deadline - Date.now());
+    const r = await this.waitInPage('mode_wait', 'mode', Math.min(budget, left));
+    const facts = r.facts;
+    if (!facts.mode) {
+      this.ctx.log({ level: 'debug', msg: 'mode_wait_timeout', polls: r.polls || 0, url: facts.url, editor: !!facts.editor, switchers: facts.switchers, body: String(facts.bodyText || '').slice(0, 80) });
+    }
+    return facts;
+  }
+
+  async openModeMenu(phaseName) {
+    let last = { ok: false, reason: 'open_failed', options: [], text: '' };
+    // The pill ignores a click while the composer is still settling (and its
+    // tooltip can swallow the first one), so a picker that stayed shut is worth
+    // one more gesture rather than a whole failed attempt.
+    for (let i = 0; i < 2; i++) {
+      await this.pressEscape();
+      const opened = await this.findTagClick(this.cfg.modeButton, phaseName + ':' + i);
+      if (!opened.ok) { last = { ok: false, reason: opened.reason || 'open_failed', options: [], text: opened.text || '' }; await sleep(200); continue; }
+      const facts = await this.waitForOptions();
+      const options = (facts && facts.options) || [];
+      const visible = this.visibleOpts({ options });
+      last = { ok: visible.length > 0, reason: visible.length ? '' : 'menu_empty', options, text: opened.text || '' };
+      if (last.ok) return last;
+      await sleep(200);
+    }
+    return last;
+  }
+
+  // The pill is the fast path; the menu is the authority.
+  //
+  // Through 2026-11 the pill carried everything ("4 Neon · 높음"). The current
+  // build paints only the model *name* ("Neon") and leaves the version on the
+  // menu row ("4 Neon"), and keeps the reasoning level in a 사고 수준 submenu.
+  // A pill read therefore cannot settle the question any more; the menu marks
+  // its current model and level with a `selected` class, and that is what this
+  // reads. It opens and closes the picker (a UI gesture, never a send).
+  async readMenuMode(phaseName) {
+    const menu = await this.openModeMenu(phaseName);
+    if (!menu.ok) return { ok: false, reason: menu.reason, options: [], levels: [] };
+    // The `selected` marks land a beat after the popover paints; reading the
+    // rows too early reports "no model chosen" for a mode that is in fact
+    // pinned (observed 2026-11-29).
+    const settled = await this.waitInPage(phaseName + '_sel', 'selection', 2500).catch(() => null);
+    const rows = this.visibleOpts((settled && settled.facts) || menu);
+    const selModel = rows.find((o) => o.sel && looksLikeModel(o.text));
+    let levels = rows.filter((o) => parseReasoningOption(o.text));
+    if (!levels.length) {
+      const entry = rows.find((o) => !looksLikeModel(o.text) && /사고\s*수준|thinking|reasoning/i.test(String(o.text || '')));
+      if (entry) {
+        const tag = await this.tagOption(entry.i, 'mode_level_tag_read');
+        if (tag.ok) {
+          await this.clickTagged(tag.selector, 'mode_level_click_read');
+          levels = (await this.waitLevelOptions()).levels;
+        }
+      }
+    }
+    const selLevel = levels.find((o) => o.sel);
+    await this.pressEscape();
+    await this.clearPick();
+
+    const modelParsed = selModel ? parseModeLabel(selModel.text) : null;
+    const parsed = {
+      raw: [selModel ? selModel.text : '', selLevel ? selLevel.text : ''].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim(),
+      model: modelParsed && modelParsed.model ? modelParsed.model : null,
+      reasoning: selLevel ? parseReasoningOption(selLevel.text) : null,
+    };
+    return {
+      ok: !!parsed.model,
+      parsed,
+      label: parsed.raw,
+      selected_model: selModel ? selModel.text : '',
+      selected_level: selLevel ? selLevel.text : '',
+      levels: levels.map((o) => o.text).slice(0, 4),
+      model_rows: rows.filter((o) => looksLikeModel(o.text)).map((o) => ({ text: o.text, selected: !!o.sel })).slice(0, 6),
+    };
+  }
+
+  // Read the mode the page is really in: pill first (cheap, no gesture), then
+  // the menu when the pill cannot settle the model version or the level.
+  async readModeState(phaseName, wanted) {
+    const pill = await this.readMode(phaseName);
+    let facts = pill.facts;
+    let label = pill.label;
+    let parsed = pill.parsed;
+    if (!facts.mode) {
+      facts = await this.waitForModeButton();
+      label = this.labelOf(facts.mode);
+      parsed = parseModeLabel(label);
+    }
+    const pillMatch = modeMatches(parsed, wanted);
+    let out = { facts, label, parsed, match: pillMatch, source: 'pill', menu: null };
+    const inconclusive = pillMatch.reasons.some((r) => r === 'model_unknown' || r === 'model_version_unknown' || r === 'reasoning_unknown');
+    if (!pillMatch.ok && inconclusive) {
+      const menu = await this.readMenuMode(phaseName + '_menu');
+      out.menu = menu;
+      if (menu.ok && menu.parsed && menu.parsed.model) {
+        out = { facts, label: menu.label, parsed: menu.parsed, match: modeMatches(menu.parsed, wanted), source: 'menu', menu };
+      }
+    }
+    return out;
+  }
+
+  // Find a row, tag it and click it — all inside one page script.
+  //
+  // Doing it in two phases (tag / click) left a ~100-300ms window in which
+  // Angular re-rendered the picker; the tag then pointed at a detached node and
+  // the click guard answered `element_not_found` (measured 2026-11-29: every
+  // attempt of a run ended that way). Inside one script the gap is one evaluate.
+  async pickRow(phaseName, spec) {
+    const body = `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __pageProbe = ${pageProbe.toString()};
+const __tag = ${tagIndexedOption.toString()};
+const __clear = ${clearMarker.toString()};
+const __pageLevel = ${pageReasoningLevel.toString()};
+const __pageIsModel = ${pageIsModelOption.toString()};
+const __spec = ${JSON.stringify(spec || {})};
+await __page.evaluate(__clear, { marker: __cfg.marker });
+const __facts = await __page.evaluate(__pageProbe, __cfg);
+const __opts = (__facts.options || []).filter((o) => o.vis !== false);
+let __row = null;
+if (__spec.kind === 'entry') {
+  __row = __opts.find((o) => !__pageIsModel(o.text, '4-neon') && /사고\\s*수준|thinking|reasoning|모델|model|더 보기|more/i.test(String(o.text || '')));
+} else if (__spec.kind === 'level') {
+  __row = __opts.find((o) => __pageLevel(o.text) === __spec.level);
+} else {
+  __row = __opts.find((o) => __pageIsModel(o.text, __spec.model));
+}
+if (!__row) {
+  __aiGwEmit({ ok: false, reason: 'row_missing', options: __opts.map((o) => o.text).slice(0, 8) });
+} else {
+  const __t = await __page.evaluate(__tag, { selectors: __cfg.optionSelectors, marker: __cfg.marker, index: __row.i });
+  if (!__t.ok) { __aiGwEmit({ ok: false, reason: 'tag_missing', options: __opts.map((o) => o.text).slice(0, 8) }); }
+  else {
+    try {
+      let __forced = '';
+      let __c = null;
+      try { __c = await __page.click(__t.selector); }
+      catch (e) {
+        const __m = String((e && e.message) || e);
+        if (!/click_blocked|not_visible|no_box/.test(__m)) throw e;
+        __forced = __m.slice(0, 120);
+        __c = await __page.click(__t.selector, { force: true });
+      }
+      __aiGwEmit({ ok: true, text: __t.text, clicked: (__c && __c.clicked) || '', ack: (__c && __c.ack) || '', forced: __forced });
+    } catch (e) {
+      __aiGwEmit({ ok: false, reason: 'click_failed', text: __t.text, error: String((e && e.message) || e).slice(0, 220) });
+    }
+  }
+}
+`;
+    return this.phase(phaseName, body);
+  }
+
+  // Pick a row, opening (or reopening) the picker when the rows are not on
+  // screen yet. `task` describes what to reach:
+  //   { kind:'model', model }            a model row in the first menu level
+  //   { kind:'level', level, submenu:1 } a 사고 수준 submenu row
+  async pickRowWithRetry(phaseBase, task) {
+    for (let i = 0; i < 3; i++) {
+      let r = await this.pickRow(phaseBase + ':try' + i, task);
+      if (r.ok) return r;
+      if (r.reason === 'click_failed') {
+        // The guard refused the point (rebuilt row / icon on top) — re-read and
+        // try once more before giving up.
+        await sleep(250);
+        continue;
+      }
+      // Nothing matched: open the picker (it closes as soon as a model is
+      // chosen) and, for a level, walk into the 사고 수준 submenu.
+      const opened = await this.openModeMenu(phaseBase + ':open' + i);
+      if (!opened.ok) { await sleep(300); continue; }
+      r = await this.pickRow(phaseBase + ':retry' + i, task);
+      if (r.ok) return r;
+      if (task && task.submenu) {
+        const entry = await this.pickRow(phaseBase + ':entry' + i, { kind: 'entry' });
+        if (entry.ok) {
+          await this.waitInPage(phaseBase + ':lvl' + i, 'level', this.menuWaitMs);
+          r = await this.pickRow(phaseBase + ':after' + i, task);
+          if (r.ok) return r;
+        }
+      } else {
+        const descend = await this.pickRow(phaseBase + ':descend' + i, { kind: 'entry' });
+        if (descend.ok) {
+          await this.waitInPage(phaseBase + ':after-descend' + i, 'menu', this.menuWaitMs);
+          r = await this.pickRow(phaseBase + ':after' + i, task);
+          if (r.ok) return r;
+        }
+      }
+      await sleep(250);
+    }
+    return { ok: false, reason: 'row_missing' };
+  }
+
+  async ensureModelAndReasoning() {
+    const wanted = { model: this.ctx.model || DEFAULT_MODEL, reasoning: this.ctx.reasoning || DEFAULT_REASONING, strictVersion: this.strictVersion };
+    const log = [];
+
+    let state = await this.readModeState('mode_read', wanted);
+    if (state.facts.stop) {
+      fail(STATUS.BUSY, 'generation_in_progress', { url: state.facts.url });
+    }
+    if (!state.facts.mode) {
+      if (authLike(state.facts)) fail(STATUS.AUTH, 'login_required', { url: state.facts.url });
+      fail(STATUS.MODEL, 'mode_button_missing', {
+        url: state.facts.url,
+        editor: !!state.facts.editor,
+        visibility: state.facts.visibility,
+        switchers: state.facts.switchers,
+        blocker: state.facts.blocker || '',
+        viewport: state.facts.vw + 'x' + state.facts.vh,
+        trailing: state.facts.trailing || '',
+        body: String(state.facts.bodyText || '').slice(0, 160),
+      });
+    }
+    if (state.match.ok) {
+      return { attempts: 0, mode: formatMode(state.parsed), raw: state.label, parsed: state.parsed, warnings: state.match.warnings, source: state.source, log };
+    }
+    log.push({ step: 'initial', source: state.source, label: state.label, reasons: state.match.reasons });
+
+    for (let attempt = 1; attempt <= this.modeAttempts; attempt++) {
+      const wantLevel = normalizeReasoning(wanted.reasoning);
+      const model = await this.pickRowWithRetry('mode_model', { kind: 'model', model: wanted.model });
+      if (!model.ok) {
+        log.push({ step: 'model_option_missing', attempt, reason: model.reason, options: (model.options || []).slice(0, 8) });
+        await this.pressEscape();
+        continue;
+      }
+      log.push({ step: 'model_clicked', attempt, option: model.text });
+
+      // Let the picker finish re-rendering/closing, then reach the level.
+      await sleep(250);
+      const level = await this.pickRowWithRetry('mode_level', { kind: 'level', level: wantLevel, submenu: 1 });
+      if (level.ok) log.push({ step: 'reasoning_clicked', attempt, option: level.text });
+      else log.push({ step: 'reasoning_option_missing', attempt, reason: level.reason, options: (level.options || []).slice(0, 4) });
+
+      await this.pressEscape();
+      await this.clearPick();
+      state = await this.readModeState('mode_readback:' + attempt, wanted);
+      log.push({ step: 'readback', attempt, source: state.source, label: state.label, reasons: state.match.reasons, ok: state.match.ok });
+      if (state.match.ok) {
+        return { attempts: attempt, mode: formatMode(state.parsed), raw: state.label, parsed: state.parsed, warnings: state.match.warnings, source: state.source, log };
+      }
+    }
+
+    fail(STATUS.MODEL, 'mode_not_applied', {
+      wanted: wanted.model + ' / ' + wanted.reasoning,
+      seen: state.label,
+      seen_source: state.source,
+      blocker: state.facts.blocker || '',
+      container: (state.facts.mode && state.facts.mode.container) || '',
+      options: (this.visibleOpts({ options: (state.menu && state.menu.options) || [] }).map((o) => o.text)).slice(0, 8),
+      reasons: state.match.reasons,
+      attempts: this.modeAttempts,
+      log: log.slice(-6),
+    });
+  }
+
+  // ---------------------------------------------------------------- 3. prompt
+  async typeChunks(chunks) {
+    const body = `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __findAndTag = ${findAndTag.toString()};
+const __clearMarker = ${clearMarker.toString()};
+await __page.evaluate(__clearMarker, { marker: __cfg.marker });
+const __r = await __page.evaluate(__findAndTag, { selectors: __cfg.editor, marker: __cfg.marker });
+if (!__r.ok) { __aiGwEmit({ ok: false, reason: 'editor_missing' }); }
+else {
+  let __typed = 0, __chunks = 0;
+  try {
+    await __page.focus(__r.selector);
+    const __list = ${JSON.stringify(chunks)};
+    for (let i = 0; i < __list.length; i++) { await __page.typeText(__list[i]); __typed += __list[i].length; __chunks++; }
+    __aiGwEmit({ ok: true, typed: __typed, chunks: __chunks });
+  } catch (e) {
+    __aiGwEmit({ ok: false, reason: 'type_failed', typed: __typed, chunks: __chunks, error: String((e && e.message) || e).slice(0, 300) });
+  }
+}
+`;
+    return this.phase('type_chunks', body);
+  }
+
+  async typeLines(lines) {
+    const body = `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __findAndTag = ${findAndTag.toString()};
+const __clearMarker = ${clearMarker.toString()};
+await __page.evaluate(__clearMarker, { marker: __cfg.marker });
+const __r = await __page.evaluate(__findAndTag, { selectors: __cfg.editor, marker: __cfg.marker });
+if (!__r.ok) { __aiGwEmit({ ok: false, reason: 'editor_missing' }); }
+else {
+  try {
+    await __page.focus(__r.selector);
+    const __lines = ${JSON.stringify(lines)};
+    for (let i = 0; i < __lines.length; i++) {
+      if (i) await __page.press('Enter', 8);   // Shift+Enter = line break, not send
+      if (__lines[i]) await __page.typeText(__lines[i]);
+    }
+    __aiGwEmit({ ok: true, lines: __lines.length });
+  } catch (e) {
+    __aiGwEmit({ ok: false, reason: 'type_failed', error: String((e && e.message) || e).slice(0, 300) });
+  }
+}
+`;
+    return this.phase('type_lines', body);
+  }
+
+  async clearEditorIfNeeded(facts) {
+    if (!facts.editor || !String(facts.editor.text || '').trim()) return { cleared: 0 };
+    const body = `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __selectEditorContents = ${selectEditorContents.toString()};
+const __s = await __page.evaluate(__selectEditorContents, __cfg);
+if (!__s.ok) { __aiGwEmit({ ok: false, reason: __s.reason || 'selection_unavailable' }); }
+else {
+  try { await __page.press('Backspace'); __aiGwEmit({ ok: true, via: __s.via }); }
+  catch (e) { __aiGwEmit({ ok: false, reason: 'backspace_failed', error: String((e && e.message) || e).slice(0, 200) }); }
+}
+`;
+    const r = await this.phase('clear_editor', body);
+    if (!r.ok) fail(STATUS.JS, 'editor_not_clearable', { reason: r.reason || '', text_len: String(facts.editor.text || '').length });
+    const after = await this.probe('clear_editor_check');
+    if (after.editor && String(after.editor.text || '').trim()) {
+      fail(STATUS.JS, 'editor_not_clearable', { text_len: String(after.editor.text || '').length });
+    }
+    return { cleared: 1 };
+  }
+
+  async send() {
+    const body = `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __findAndTag = ${findAndTag.toString()};
+const __clearMarker = ${clearMarker.toString()};
+await __page.evaluate(__clearMarker, { marker: __cfg.marker });
+const __r = await __page.evaluate(__findAndTag, { selectors: __cfg.send, marker: __cfg.marker });
+if (__r.ok) {
+  try { const __c = await __page.click(__r.selector); __aiGwEmit({ ok: true, via: 'click', ack: (__c && __c.ack) || '' }); }
+  catch (e) { __aiGwEmit({ ok: false, via: 'click', error: String((e && e.message) || e).slice(0, 300) }); }
+} else {
+  try { await __page.press('Enter'); __aiGwEmit({ ok: true, via: 'enter', ack: '' }); }
+  catch (e) { __aiGwEmit({ ok: false, via: 'enter', error: String((e && e.message) || e).slice(0, 300) }); }
+}
+`;
+    const r = await this.phase('send', body);
+    if (!r.ok && /click_blocked|not_visible|no_box/.test(String(r.error || ''))) {
+      // The button is there but the click guard refused the point (a hidden
+      // duplicate, or an icon painting over it). Enter in the composer is the
+      // browser's own send gesture — same one the Shift+Enter line break is
+      // defined against — so use it instead of sending blind.
+      const entered = await this.press('Enter');
+      return { via: 'enter', click_blocked: String(r.error || '').slice(0, 120), pressed: !!entered.ok };
+    }
+    if (!r.ok) fail(STATUS.JS, 'send_unavailable', { via: r.via || '', error: r.error || '' });
+    return r;
+  }
+
+  async submitPrompt(prompt) {
+    const text = String(prompt ?? '');
+    if (!text.trim()) fail(STATUS.BADARG, 'empty_prompt', {});
+
+    let facts = await this.probe('submit_pre');
+    if (authLike(facts)) fail(STATUS.AUTH, 'login_required', { url: facts.url });
+    if (!facts.editor) fail(STATUS.JS, 'editor_missing', { url: facts.url });
+    if (facts.stop) fail(STATUS.BUSY, 'generation_in_progress', { url: facts.url });
+
+    await this.clearEditorIfNeeded(facts);
+
+    const chunks = chunkText(text, this.chunkSize);
+    const typed = await this.typeChunks(chunks);
+    if (!typed.ok) fail(STATUS.JS, 'prompt_insert_failed', { reason: typed.reason || '', typed: typed.typed || 0 });
+
+    let check = await this.probe('submit_typed');
+    let cmp = comparePrompt(text, check.editor ? check.editor.text : '');
+
+    if (!cmp.ok && /\n/.test(text)) {
+      // Long Markdown can lose its line breaks through Input.insertText in some
+      // Scribe/Quill versions. Retry line by line with Shift+Enter, which is the
+      // browser's own "new line" gesture and never submits.
+      await this.clearEditorIfNeeded(check);
+      const lines = text.replace(/\r\n/g, '\n').split('\n');
+      const byLine = await this.typeLines(lines);
+      if (byLine.ok) {
+        check = await this.probe('submit_typed_lines');
+        cmp = comparePrompt(text, check.editor ? check.editor.text : '');
+        if (cmp.ok) cmp.via = 'lines';
+      }
+    }
+    if (!cmp.ok) {
+      fail(STATUS.JS, 'prompt_insert_mismatch', {
+        expected_len: normPromptText(text).length,
+        got_len: normPromptText(check.editor ? check.editor.text : '').length,
+        ratio: Number(cmp.ratio.toFixed(3)),
+        tail_ok: !!cmp.tail_ok,
+      });
+    }
+
+    const turnsBefore = Number(check.turns || 0);
+    const lenBefore = String(check.lastText || '').length;
+    const sent = await this.send();
+
+    // Watch for the app accepting the prompt before waiting for the answer:
+    // a prompt that never left the editor must not be reported as a timeout.
+    const deadline = Date.now() + Math.min(this.sendWaitMs, Math.max(2000, this.ctx.deadline - Date.now()));
+    let observe = null;
+    while (true) {
+      observe = await this.probe('send_observe');
+      if (authLike(observe) && !observe.editor) {
+        fail(STATUS.AUTH, 'session_lost_during_send', { url: observe.url });
+      }
+      const turnsNow = Number(observe.turns || 0);
+      const editorEmpty = !observe.editor || !String(observe.editor.text || '').trim();
+      if (observe.stop || turnsNow > turnsBefore || editorEmpty) break;
+      if (Date.now() >= deadline) {
+        fail(STATUS.JS, 'send_not_observed', {
+          via: sent.via,
+          turns_before: turnsBefore,
+          turns_now: turnsNow,
+          editor_len: observe.editor ? String(observe.editor.text || '').length : null,
+          url: observe.url,
+        });
+      }
+      await sleep(Math.min(400, this.pollMs));
+    }
+
+    return {
+      chars: normPromptText(text).length,
+      chunks: chunks.length,
+      via: sent.via,
+      insert: cmp.exact ? 'exact' : (cmp.via === 'lines' ? 'lines' : 'verified'),
+      turns_before: turnsBefore,
+      len_before: lenBefore,
+    };
+  }
+
+  // ---------------------------------------------------------------- 4. answer
+  async waitForCompletion({ turnsBefore = 0, lenBefore = 0 } = {}) {
+    const started = Date.now();
+    const left = Math.max(2000, this.ctx.deadline - Date.now() - 1500);
+    const budget = Math.max(2000, Math.min(left, this.ctx.timeoutMs));
+    // Sampling happens inside the page: one document, one acquire, no
+    // stopLoading between samples. A Node-side loop here aborted the app's own
+    // streaming fetch on every poll (see waitInPage).
+    const body = `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __pageProbe = ${pageProbe.toString()};
+const __deadline = Date.now() + ${budget};
+const __stableMs = ${this.stableMs};
+const __pollMs = ${this.pollMs};
+const __turnsBefore = ${Number(turnsBefore) || 0};
+const __lenBefore = ${Number(lenBefore) || 0};
+let __lastLen = -1, __stableSince = 0, __samples = 0, __stopSeen = false, __grew = false;
+let __facts = null;
+let __done = '';
+while (true) {
+  __facts = await __page.evaluate(__pageProbe, __cfg);
+  const __len = String(__facts.lastText || '').length;
+  const __turns = Number(__facts.turns || 0);
+  if (__facts.stop) __stopSeen = true;
+  if (__turns > __turnsBefore || __len > __lenBefore + 5) __grew = true;
+  if (__len > 0 && __len === __lastLen) { if (!__stableSince) __stableSince = Date.now(); }
+  else __stableSince = 0;
+  __samples++;
+  if (!__facts.stop && __grew && __len > 0 && __stableSince && (Date.now() - __stableSince) >= __stableMs && __samples >= 3) {
+    __done = 'quiet';
+    break;
+  }
+  __lastLen = __len;
+  if (Date.now() >= __deadline) { __done = 'timeout'; break; }
+  const __left = __deadline - Date.now();
+  await new Promise((r) => setTimeout(r, Math.max(100, Math.min(__pollMs, __left))));
+}
+__aiGwEmit({ ok: true, done: __done, facts: __facts, samples: __samples, chars: String(__facts && __facts.lastText || '').length, turns: Number(__facts && __facts.turns || 0), stop_seen: __stopSeen, stable_ms: __stableSince ? Date.now() - __stableSince : 0 });
+`;
+    const r = await this.phase('completion', body, { timeoutMs: Math.min(120000, budget + 10000) });
+    const facts = r.facts || {};
+    if (authLike(facts) && !facts.editor) {
+      fail(STATUS.AUTH, 'session_lost_during_response', { url: facts.url });
+    }
+    if (r.done === 'quiet') {
+      return {
+        turns: Number(r.turns || 0),
+        chars: Number(r.chars || 0),
+        stop_seen: !!r.stop_seen,
+        stable_ms: Number(r.stable_ms || 0),
+        waited_ms: Date.now() - started,
+        samples: Number(r.samples || 0),
+        selector_url: facts.url,
+      };
+    }
+    fail(STATUS.TIMEOUT, 'response_timeout', {
+      waited_ms: Date.now() - started,
+      chars: Number(r.chars || 0),
+      turns: Number(r.turns || 0),
+      stop_visible: !!facts.stop,
+      stop_seen: !!r.stop_seen,
+      samples: Number(r.samples || 0),
+      url: facts.url,
+      visibility: facts.visibility,
+      responses: facts.responses,
+      markdown: facts.markdown,
+      body_len: facts.bodyLen,
+      viewport: facts.vw + 'x' + facts.vh,
+    });
+  }
+
+  // ------------------------------------------------------------ 5. markdown
+  async extractMarkdown() {
+    const body = `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __serializeResponse = ${serializeResponse.toString()};
+const __r = await __page.evaluate(__serializeResponse, {
+  selectors: __cfg.response,
+  skipTags: ${JSON.stringify(DEFAULT_SKIP_TAGS)},
+  skipClasses: ${JSON.stringify(DEFAULT_SKIP_CLASSES)},
+  skipLabels: ${JSON.stringify(DEFAULT_SKIP_LABELS)},
+});
+__aiGwEmit({ ok: true, found: !!__r.found, selector: __r.selector || '', url: __r.url || '', tree: __r.tree || null });
+`;
+    const r = await this.phase('extract', body, {
+      timeoutMs: Math.min(30000, Math.max(5000, this.ctx.deadline - Date.now())),
+    });
+    if (!r.found) fail(STATUS.JS, 'response_not_found', { selectors: this.cfg.response.length });
+    const markdown = treeToMarkdown(r.tree);
+    if (!markdown.trim()) fail(STATUS.EMPTY, 'empty_response', { selector: r.selector || '' });
+    return { markdown, chars: markdown.length, selector: r.selector || '' };
+  }
+
+  // --------------------------------------------------------------- lifecycle
+  async startNewChat() {
+    const r = await this.findTagClick(this.cfg.newChat, ' new_chat'.trim());
+    if (!r.ok) return { ok: false, reason: r.reason || 'not_found' };
+    if (this.appSettleMs > 0) await sleep(Math.min(600, this.appSettleMs));
+    return { ok: true, text: r.text || '' };
+  }
+
+  // Close the tab (and the space) when the run is not --keep-alive.
+  async release() {
+    const body = `__aiGwEmit({ ok: true, released: true });\n`;
+    try {
+      return await this.phase('release', body, { keep: false, timeoutMs: 5000 });
+    } catch (e) {
+      this.ctx.log({ level: 'warn', msg: 'release_failed', error: String((e && e.message) || e) });
+      return { ok: false };
+    }
+  }
+}
+
+export default GeminiAdapter;

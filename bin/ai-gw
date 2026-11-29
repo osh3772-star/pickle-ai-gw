@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# ai-gw · bin/ai-gw — launcher.
+#
+# Why a shell launcher instead of a `#!/usr/bin/env node` script: in this image
+# (and in a few minimal containers) node is not on PATH even though a perfectly
+# good binary exists. The gateway is used by schedulers and agents whose PATH we
+# do not control, so the launcher resolves node itself, in this order:
+#
+#   1. $AI_GW_NODE                      explicit override (wins always)
+#   2. node on PATH
+#   3. the bundled runtime this workspace already carries
+#   4. any unpacked node-v*/bin/node under /workspace/.tmp
+#
+# Nothing else is guessed: if none of those exist, the launcher says exactly
+# what it looked for and exits 17 (F-INTERNAL) instead of a cryptic 127.
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  DIR="$(cd -P "$(dirname "$SELF")" >/dev/null 2>&1 && pwd)"
+  SELF="$(readlink "$SELF")"
+  case "$SELF" in /*) ;; *) SELF="$DIR/$SELF" ;; esac
+done
+BIN_DIR="$(cd -P "$(dirname "$SELF")" >/dev/null 2>&1 && pwd)"
+ROOT="$(cd -P "$BIN_DIR/.." >/dev/null 2>&1 && pwd)"
+
+find_node() {
+  if [ -n "${AI_GW_NODE:-}" ]; then
+    if [ -x "$AI_GW_NODE" ]; then printf '%s\n' "$AI_GW_NODE"; return 0; fi
+    printf 'ai-gw: AI_GW_NODE is set but not executable: %s\n' "$AI_GW_NODE" >&2
+    return 1
+  fi
+  if command -v node >/dev/null 2>&1; then command -v node; return 0; fi
+  local c
+  for c in \
+    /workspace/.tmp/node10/node-v22.23.5-linux-x64/bin/node \
+    /workspace/.tmp/node/node/bin/node \
+    "$ROOT/.runtime/bin/node" \
+    /usr/local/bin/node /usr/bin/node; do
+    if [ -x "$c" ]; then printf '%s\n' "$c"; return 0; fi
+  done
+  # Last resort: an unpacked distribution under /workspace/.tmp (no sort -V assumption).
+  for c in /workspace/.tmp/node*/node-*/bin/node; do
+    if [ -x "$c" ]; then printf '%s\n' "$c"; return 0; fi
+  done
+  return 1
+}
+
+NODE_BIN="$(find_node || true)"
+if [ -z "${NODE_BIN:-}" ]; then
+  printf 'ai-gw: no node runtime found (looked at $AI_GW_NODE, PATH, /workspace/.tmp/node10/...).\n' >&2
+  printf 'ai-gw: set AI_GW_NODE=/path/to/node or install Node >= 22.\n' >&2
+  exit 17
+fi
+
+exec "$NODE_BIN" "$BIN_DIR/ai-gw.mjs" "$@"

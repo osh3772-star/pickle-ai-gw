@@ -1,0 +1,40 @@
+# ai-gw · deploy/pickle-ultra-cdp.service.example
+#
+# Reference unit for the browser side of the gateway. ai-gw deliberately does
+# not own Chrome's lifecycle (see README §운영): one supervised daemon, one
+# profile, many gateway calls.
+#
+# Install:
+#   sudo cp deploy/pickle-ultra-cdp.service.example /etc/systemd/system/pickle-ultra-cdp.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pickle-ultra-cdp
+#   systemctl status pickle-ultra-cdp
+#
+# Notes
+#  * User must be the account that owns the browser profile (and the login in it).
+#  * Do NOT run this while a build loop is using the same state dir: the socket
+#    and profile are single-owner.
+#  * Restart=on-failure is what turns a crashed renderer into a recovered
+#    daemon; the gateway reports F-NET in the window before it is back.
+
+[Unit]
+Description=Pickle Ultra CDP daemon (browser for ai-gw)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pickle
+WorkingDirectory=/workspace/pickle-ultra
+Environment=PICKLE_ULTRA_STATE_DIR=/workspace/pickle-ultra/.state
+Environment=PICKLE_ULTRA_HEADLESS=1
+# The daemon is a long-lived process; it starts Chrome itself on first use.
+ExecStart=/usr/bin/env node /workspace/pickle-ultra/bin/cdp-daemon.mjs
+Restart=on-failure
+RestartSec=3
+# A crashed renderer can leave the profile locked; the daemon handles that on
+# start (clearStaleProfileLocks), so no pre-stop cleanup is needed here.
+TimeoutStopSec=20
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

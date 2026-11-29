@@ -1,0 +1,122 @@
+// ai-gw · tests/mode.test.mjs — the mode button reader/matcher.
+import { runSuite } from './lib/assert.mjs';
+import {
+  parseModeLabel,
+  parseModelSpec,
+  modeMatches,
+  isModelOption,
+  isReasoningOption,
+  parseReasoningOption,
+  looksLikeModel,
+  normalizeReasoning,
+  formatMode,
+  reasoningLabel,
+} from '../lib/gemini-mode.mjs';
+
+await runSuite('mode', async (t) => {
+  // --- model spec
+  const spec = parseModelSpec('4-neon');
+  t.eq([spec.version, spec.name], ['4', 'neon'], 'spec: 4-neon splits into version+name');
+  t.eq(parseModelSpec('4 Neon').version, '4', 'spec: space form accepted');
+  t.eq(parseModelSpec('2.5-pro').name, 'pro', 'spec: 2.5-pro');
+  t.eq(parseModelSpec('Neon').version, null, 'spec: versionless Neon');
+
+  // --- label parsing
+  const a = parseModeLabel('4 Neon\n높음');
+  t.eq(a.model, { version: '4', name: 'neon' }, 'label: button text model');
+  t.eq(a.reasoning, 'high', 'label: button text reasoning');
+
+  const b = parseModeLabel('현재 4 Neon 높음 모드 사용 중');
+  t.eq(b.reasoning, 'high', 'label: aria sentence reasoning');
+  t.eq(b.model.version, '4', 'label: aria sentence version');
+
+  const c = parseModeLabel('2.5 Pro · 자동');
+  t.eq([c.model.version, c.model.name, c.reasoning], ['2.5', 'pro', 'auto'], 'label: pro + auto');
+
+  const d = parseModeLabel('Gemini 4 Neon — 사고 수준: 높음');
+  t.eq(d.reasoning, 'high', 'label: explicit 사고 수준');
+
+  const e = parseModeLabel('3 Flash\n낮음');
+  t.eq([e.model.name, e.reasoning], ['flash', 'low'], 'label: flash low');
+
+  t.eq(parseModeLabel('').model, null, 'label: empty has no model');
+
+  // --- matching
+  const strict = modeMatches(parseModeLabel('4 Neon\n높음'), { model: '4-neon', reasoning: 'high' });
+  t.ok(strict.ok, 'match: exact 4 Neon 높음');
+
+  const versionless = parseModeLabel('Neon\n높음');
+  t.ok(!modeMatches(versionless, { model: '4-neon', reasoning: 'high' }).ok, 'match: versionless is not trusted by default');
+  t.ok(modeMatches(versionless, { model: '4-neon', reasoning: 'high', strictVersion: false }).ok, 'match: versionless allowed when opted in');
+  t.ok(modeMatches(versionless, { model: '4-neon', reasoning: 'high', strictVersion: false }).warnings.includes('model_version_unknown'), 'match: versionless warns');
+
+  const wrongModel = modeMatches(parseModeLabel('2.5 Pro\n자동'), { model: '4-neon', reasoning: 'high' });
+  t.ok(!wrongModel.ok, 'match: wrong model rejected');
+  t.ok(wrongModel.reasons.includes('model_name'), 'match: wrong model reason');
+  t.ok(wrongModel.reasons.includes('reasoning_level'), 'match: wrong reasoning reason');
+
+  const wrongLevel = modeMatches(parseModeLabel('4 Neon\n낮음'), { model: '4-neon', reasoning: 'high' });
+  t.ok(!wrongLevel.ok && wrongLevel.reasons.includes('reasoning_level'), 'match: 4 Neon 낮음 rejected');
+
+  const auto = modeMatches(parseModeLabel('4 Neon\n자동'), { model: '4-neon', reasoning: 'high' });
+  t.ok(!auto.ok, 'match: 자동 is not 높음');
+
+  // 4.0 vs 4 must not be treated as different majors
+  t.ok(modeMatches(parseModeLabel('4.0 Neon\n높음'), { model: '4-neon', reasoning: 'high' }).ok, 'match: 4.0 satisfies 4');
+
+  // --- option matching
+  t.ok(isModelOption('4 Neon\n가장 강력한 사고', '4-neon'), 'option: 4 Neon row matches');
+  t.ok(!isModelOption('4 Flash\n빠른 응답', '4-neon'), 'option: 4 Flash row does not');
+  t.ok(!isModelOption('2.5 Pro\n복잡한 작업', '4-neon'), 'option: 2.5 Pro row does not');
+  t.ok(!isModelOption('Neon\n최신', '4-neon'), 'option: versionless row is not accepted as 4 Neon');
+  t.ok(looksLikeModel('2.5 Pro\n최고 성능 model'), 'option: a model row is recognised as a model');
+  t.ok(!looksLikeModel('모델 선택'), 'option: a submenu entry is not a model row');
+
+  t.ok(isReasoningOption('높음\n깊은 사고', 'high'), 'option: 높음 row');
+  t.ok(isReasoningOption('사고 수준: 높음', 'high'), 'option: 사고 수준 높음 row');
+  t.ok(isReasoningOption('High', 'high'), 'option: High row');
+  t.ok(!isReasoningOption('보통\n균형', 'high'), 'option: 보통 row rejected');
+  t.ok(!isReasoningOption('낮음\n빠른 응답', 'high'), 'option: 낮음 row rejected');
+  t.ok(!isReasoningOption('높은 성능 모델', 'high'), 'option: prose with 높은 rejected');
+  t.ok(isReasoningOption('높음: 복잡한 작업에 적합, 보통보다 느림', 'high'), 'option: label before a colon wins over the description');
+  t.ok(!isReasoningOption('복잡한 작업에 적합, 보통보다 느림', 'high'), 'option: description-only row rejected');
+  t.ok(!isReasoningOption('보통: 균형', 'high'), 'option: another level before a colon rejected');
+
+  // --- 2026-11 UI: the pill carries the model name only ("Neon"), the menu row
+  // carries the version ("4 Neon") and the level sits in a 사고 수준 submenu.
+  const pill2 = parseModeLabel('Neon\n높음');
+  t.eq(pill2.model, { version: null, name: 'neon' }, 'v2 pill: model name without version');
+  t.eq(pill2.reasoning, 'high', 'v2 pill: level on the second line');
+  t.ok(
+    modeMatches(pill2, { model: '4-neon', reasoning: 'high' }).reasons.includes('model_version_unknown'),
+    'v2 pill: version-less pill needs the menu'
+  );
+  const pill2aria = parseModeLabel('모드 선택 도구 열기, 현재 Neon 높음 모드 사용 중');
+  t.eq([pill2aria.model.name, pill2aria.model.version, pill2aria.reasoning], ['neon', null, 'high'], 'v2 pill: aria sentence parses without a version');
+
+  const neonRow = parseModeLabel('심층 분석\n4 Neon\n신규');
+  t.eq([neonRow.model.version, neonRow.model.name], ['4', 'neon'], 'v2 row: 심층 분석 4 Neon 신규 carries the version');
+  t.ok(isModelOption('심층 분석\n4 Neon\n신규', '4-neon'), 'v2 row: matches 4 Neon');
+  t.ok(!isModelOption('자동 모드\n사용자의 요구에 맞게 조정', '4-neon'), 'v2 row: 자동 모드 is not a model row');
+  t.ok(!looksLikeModel('자동 모드\n사용자의 요구에 맞게 조정'), 'v2 row: 자동 모드 is not treated as a model');
+
+  t.eq(parseReasoningOption('높음\n매우 철저함'), 'high', 'v2 level row: 높음/매우 철저함');
+  t.eq(parseReasoningOption('보통\n균형 잡힌 깊이'), 'standard', 'v2 level row: 보통');
+  t.eq(parseReasoningOption('낮음\n속도 및 효율성'), 'low', 'v2 level row: 낮음');
+  t.eq(parseReasoningOption(' 높음 매우 철저함'), '', 'v2 level row: the closed submenu\'s one-line form is not a level label');
+  t.eq(parseReasoningOption('사고 수준'), '', 'v2 level row: the submenu entry itself is not a level');
+  t.eq(parseReasoningOption('심층 분석\n4 Neon\n신규'), '', 'v2 level row: a model row is not a level');
+  t.ok(isReasoningOption('높음\n매우 철저함', 'high'), 'v2 option: 높음 row matches high');
+  t.ok(!isReasoningOption('낮음\n속도 및 효율성', 'high'), 'v2 option: 낮음 row rejected for high');
+
+  // --- reasoning aliases
+  t.eq(normalizeReasoning('높음'), 'high', 'reason: 높음 alias');
+  t.eq(normalizeReasoning('HIGH'), 'high', 'reason: HIGH alias');
+  t.eq(normalizeReasoning('보통'), 'standard', 'reason: 보통 alias');
+  t.eq(normalizeReasoning('자동'), 'auto', 'reason: 자동 alias');
+  t.eq(normalizeReasoning('turbo'), '', 'reason: unknown is empty');
+  t.eq(reasoningLabel('high'), '높음', 'reason: high label is Korean UI text');
+  t.eq(formatMode(parseModeLabel('4 Neon\n높음')), '4 Neon · 높음', 'format: verdict mode string');
+  t.eq(formatMode(parseModeLabel('2.5 Pro\n자동')), '2.5 Pro · 자동', 'format: another model');
+  t.eq(formatMode(parseModeLabel('아무 말')), '', 'format: unparseable is empty');
+});
