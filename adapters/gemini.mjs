@@ -32,7 +32,7 @@ import {
   DEFAULT_REASONING,
 } from '../lib/gemini-mode.mjs';
 import { treeToMarkdown, serializeResponse, DEFAULT_SKIP_CLASSES, DEFAULT_SKIP_LABELS, DEFAULT_SKIP_TAGS } from '../lib/dom2md.mjs';
-import { pageProbe, pageReasoningLevel, pageIsModelOption, findAndTag, tagIndexedOption, clearMarker, selectEditorContents } from './gemini-page.mjs';
+import { pageProbe, pageReasoningLevel, pageIsModelOption, findAndTag, tagIndexedOption, clearMarker, selectEditorContents, pageDismissConsent } from './gemini-page.mjs';
 
 export const GEMINI_CFG = {
   modeButton: [
@@ -76,6 +76,19 @@ export const GEMINI_CFG = {
     'a[aria-label="로그인"]',
   ],
   turns: ['model-response', 'message-content.model-response-text', '.model-response-text'],
+  // The consent/notice banner over the composer (2026-11-30). The measured chain
+  // is section.gem-banner-container < gem-banner < condensed-tos-disclaimer, and
+  // its one confirm button is [확인]. `accept` is an exact-text list (punctuation
+  // trimmed): a banner offering only 취소/닫기/설정 is left alone and reported.
+  consent: {
+    banners: [
+      'condensed-tos-disclaimer',
+      'section.gem-banner-container condensed-tos-disclaimer',
+      'section.gem-banner-container',
+    ],
+    buttons: ['button', '[role="button"]', 'a[role="button"]'],
+    accept: ['확인', '동의', '동의합니다', '확인했습니다', 'Accept', 'I agree', 'Agree', 'Got it'],
+  },
   optionSelectors: [
     // 2026-11 UI: the picker is a `gem-menu` popover inside bard-mode-switcher
     // (not the app-wide .cdk-overlay-container), and "사고 수준" opens a second
@@ -355,6 +368,33 @@ __aiGwEmit({ ok: true, cleared: __r.cleared });
     return { facts, label: this.labelOf(facts.mode), parsed: parseModeLabel(this.labelOf(facts.mode)) };
   }
 
+  // Press the consent banner's own confirm button, once, and say what happened
+  // (2026-11-30). The rule lives in adapters/gemini-page.mjs (`pageDismissConsent`)
+  // and the texts it accepts live in GEMINI_CFG.consent — Node only carries them
+  // into the page and reads the answer, so the wording is a config line, not a
+  // decision spread across two files. A banner with no accept button is reported
+  // (`found=1 clicked=0 reason=no_accept`) and NOT dismissed by some other
+  // button: which button to press is the operator's call, not the gateway's.
+  async dismissConsent(phaseName) {
+    const body = `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __dismiss = ${pageDismissConsent.toString()};
+let __r = null;
+try { __r = await __page.evaluate(__dismiss, __cfg); } catch (e) { __r = { found: 0, clicked: 0, reason: 'evaluate_failed', error: String((e && e.message) || e).slice(0, 160) }; }
+__aiGwEmit(__r && typeof __r === 'object' ? __r : { found: 0, clicked: 0, reason: 'empty' });
+`;
+    try {
+      const r = await this.phase(phaseName, body);
+      return r;
+    } catch (e) {
+      // The banner check is never worth failing a run: a page that refused the
+      // evaluate is reported and the run goes on to the mode read, which will
+      // fail with its own name if the banner really is in the way.
+      this.ctx.log({ level: 'debug', msg: 'consent_probe_failed', phase: phaseName, error: String((e && e.message) || e).slice(0, 160) });
+      return { found: 0, clicked: 0, reason: 'probe_failed' };
+    }
+  }
+
   // One page-side poll instead of a phase per sample.
   //
   // Every acquirePage makes the daemon stop whatever the tab is still loading
@@ -617,9 +657,31 @@ if (!__row) {
     const wanted = { model: this.ctx.model || DEFAULT_MODEL, reasoning: this.ctx.reasoning || DEFAULT_REASONING, strictVersion: this.strictVersion };
     const log = [];
 
+    // The consent banner first (2026-11-30): while it covers the composer, the
+    // mode pill is unreadable and every click on it lands on the banner. One
+    // probe, one confirm press if the banner offers one, then the mode is read.
+    const consent = await this.dismissConsent('consent_probe');
+    if (consent && consent.clicked) {
+      log.push({ step: 'consent_dismissed', selector: consent.selector, label: consent.label });
+      await sleep(500);
+    } else if (consent && consent.found) {
+      log.push({ step: 'consent_left_alone', reason: consent.reason, buttons: (consent.buttons || []).slice(0, 6) });
+    }
+
     let state = await this.readModeState('mode_read', wanted);
     if (state.facts.stop) {
       fail(STATUS.BUSY, 'generation_in_progress', { url: state.facts.url });
+    }
+    // A pill that is still unreadable after the banner was dealt with may have
+    // been re-covered by a second banner (or the first one re-rendered): one more
+    // look before calling it a missing mode button.
+    if (!state.facts.mode && !(consent && consent.clicked)) {
+      const again = await this.dismissConsent('consent_retry');
+      if (again && again.clicked) {
+        log.push({ step: 'consent_dismissed_retry', selector: again.selector, label: again.label });
+        await sleep(500);
+        state = await this.readModeState('mode_read_after_consent', wanted);
+      }
     }
     if (!state.facts.mode) {
       if (authLike(state.facts)) fail(STATUS.AUTH, 'login_required', { url: state.facts.url });
@@ -629,13 +691,14 @@ if (!__row) {
         visibility: state.facts.visibility,
         switchers: state.facts.switchers,
         blocker: state.facts.blocker || '',
+        consent: consent || null,
         viewport: state.facts.vw + 'x' + state.facts.vh,
         trailing: state.facts.trailing || '',
         body: String(state.facts.bodyText || '').slice(0, 160),
       });
     }
     if (state.match.ok) {
-      return { attempts: 0, mode: formatMode(state.parsed), raw: state.label, parsed: state.parsed, warnings: state.match.warnings, source: state.source, log };
+      return { attempts: 0, mode: formatMode(state.parsed), raw: state.label, parsed: state.parsed, warnings: state.match.warnings, source: state.source, consent: consent || null, log };
     }
     log.push({ step: 'initial', source: state.source, label: state.label, reasons: state.match.reasons });
 

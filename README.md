@@ -222,8 +222,12 @@ head -20 /tmp/ai-gw-live.md
 `GEMINI_CFG`를 갱신합니다.
 `detail.blocker` 가 채워져 있으면 **셀렉터 문제가 아니라 그 요소가 모드 알약을 가리고 있는 것**입니다
 (2026-11-29 실측: `section.gem-banner-container < gem-banner < condensed-tos-disclaimer` — Gemini 약관/공지
-배너). 약관 확인은 사람이 하는 일이라 게이트웨이가 대신 누르지 않습니다. 그 화면을 한 번 정리한 뒤
-다시 실행하세요.
+배너). 2026-11-30부터 게이트웨이가 이 배너를 **스스로 처리**합니다: 모드를 읽기 전에 배너 안의
+`확인`/`동의` 버튼(`GEMINI_CFG.consent.accept`)을 정확히 한 번 누르고, 그 결과를 `detail.consent`
+(`found`, `clicked`, `label`, `selector`, `buttons`)로 남깁니다. 배너에 확인 버튼이 없고
+`취소`/`닫기`/`설정`만 있으면 **누르지 않고** `reason=no_accept`로 보고합니다(거부·설정 버튼을
+대신 누르는 것은 주어진 결정이 아닙니다). 문구가 바뀌어 확인 버튼을 못 찾으면 `buttons`가 본
+목록을 그대로 보여 주므로 `GEMINI_CFG.consent` 한 줄만 고치면 됩니다.
 `F-AUTH`면 그 프로필에서 `gemini.google.com/app` 로그인 후 재시도합니다.
 
 ### 프로필 경로 (반드시 `PICKLE_ULTRA_PROFILE`)

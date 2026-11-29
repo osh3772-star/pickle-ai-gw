@@ -315,3 +315,99 @@ export function selectEditorContents(arg) {
   } catch (e) {}
   return { ok: false, reason: 'selection_unavailable' };
 }
+
+// The consent/notice banner that can cover the composer and the mode pill
+// (2026-11-30, measured: section.gem-banner-container < gem-banner <
+// condensed-tos-disclaimer, with a [확인] button). It is not a selector problem:
+// while it is up, a click on the pill lands on the banner, the mode reads as
+// missing, and every run ends F-MODEL/mode_button_missing with `blocker=…`.
+//
+// The operator asked for exactly one gesture here — press the banner's own
+// confirm button and carry on — so this function is narrow on purpose:
+//   * it only looks INSIDE a banner element matched by cfg.consent.banners;
+//   * it only presses a button whose text (or aria-label) equals one of
+//     cfg.consent.accept, after stripping trailing punctuation;
+//   * a banner whose buttons are only 취소/닫기/나중에/설정/거부/… is reported as
+//     `found=1 clicked=0 reason=no_accept` and left alone — pressing a reject or
+//     a settings button would be a different decision than the one given;
+//   * it reports what it saw (selector, button labels) either way, so a banner
+//     whose wording changed is a one-line diagnosis instead of a mystery.
+// Called before the mode is read, and again if the pill turns out to be covered.
+export function pageDismissConsent(arg) {
+  const cfg = arg || {};
+  const consent = cfg.consent || {};
+  const bannerSels = consent.banners || [];
+  const buttonSels = consent.buttons || ['button', '[role="button"]', 'a[role="button"]'];
+  const accept = (consent.accept || []).map((s) => String(s).toLowerCase());
+  const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').replace(/[.．。!！:：>»›·…\-–—]+$/g, '').trim().toLowerCase();
+  const txt = (e) => {
+    if (!e) return '';
+    if (e.innerText != null && String(e.innerText).length) return String(e.innerText).replace(/\s+/g, ' ').trim();
+    if (e.textContent != null) return String(e.textContent).replace(/\s+/g, ' ').trim();
+    return '';
+  };
+  const visible = (e) => {
+    if (!e || typeof e.getBoundingClientRect !== 'function') return true;
+    try {
+      const r = e.getBoundingClientRect();
+      if (r && (r.width === 0 || r.height === 0)) return false;
+    } catch (err) { /* no layout: assume visible */ }
+    return true;
+  };
+  const bannerCount = () => {
+    let n = 0;
+    for (let i = 0; i < bannerSels.length; i++) {
+      try { n = Math.max(n, document.querySelectorAll(bannerSels[i]).length); } catch (err) { /* bad selector */ }
+    }
+    return n;
+  };
+  const out = { found: 0, clicked: 0, label: '', selector: '', buttons: [], remaining: 0, reason: '' };
+  let banner = null;
+  let usedSel = '';
+  for (let i = 0; i < bannerSels.length; i++) {
+    let list = null;
+    try { list = document.querySelectorAll(bannerSels[i]); } catch (err) { list = null; }
+    if (!list || !list.length) continue;
+    for (let k = 0; k < list.length; k++) {
+      if (!visible(list[k])) continue;
+      banner = list[k];
+      usedSel = bannerSels[i];
+      break;
+    }
+    if (banner) break;
+  }
+  out.remaining = bannerCount();
+  if (!banner) { out.reason = 'absent'; return out; }
+  out.found = 1;
+  out.selector = usedSel;
+  const cands = [];
+  for (let i = 0; i < buttonSels.length; i++) {
+    let list = null;
+    try { list = banner.querySelectorAll(buttonSels[i]); } catch (err) { list = null; }
+    if (!list) continue;
+    for (let k = 0; k < list.length; k++) {
+      if (list[k] && cands.indexOf(list[k]) < 0) cands.push(list[k]);
+    }
+  }
+  let target = null;
+  for (let i = 0; i < cands.length; i++) {
+    const t = norm(txt(cands[i]));
+    const al = norm(cands[i].getAttribute ? cands[i].getAttribute('aria-label') : '');
+    out.buttons.push(txt(cands[i]).slice(0, 40));
+    if (!target && (accept.indexOf(t) >= 0 || (al && accept.indexOf(al) >= 0))) target = cands[i];
+  }
+  if (!target) { out.reason = 'no_accept'; return out; }
+  out.label = txt(target).slice(0, 40);
+  try {
+    if (typeof target.click === 'function') target.click();
+    else if (typeof MouseEvent === 'function' && target.dispatchEvent) target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    else { out.reason = 'no_click'; return out; }
+  } catch (err) {
+    out.reason = 'click_threw';
+    out.error = String((err && err.message) || err).slice(0, 160);
+    return out;
+  }
+  out.clicked = 1;
+  out.reason = 'clicked';
+  return out;
+}

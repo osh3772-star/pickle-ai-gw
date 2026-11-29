@@ -44,6 +44,12 @@ export function el(tag, attrs = {}, children = [], meta = null) {
     setAttribute(n, v) { this._attrs[n] = String(v); },
     removeAttribute(n) { delete this._attrs[n]; },
     hasAttribute(n) { return Object.prototype.hasOwnProperty.call(this._attrs, n); },
+    // Scoped queries, the way a real element has them: a page function that
+    // looks INSIDE a banner (adapters/gemini-page.mjs `pageDismissConsent`)
+    // must not need a different shape here than in the browser. selectAll is
+    // hoisted, so defining these on the node is safe.
+    querySelector(sel) { const l = selectAll(this, sel); return l.length ? l[0] : null; },
+    querySelectorAll(sel) { return selectAll(this, sel); },
     focus() {
       this._focused = true;
       if (this.meta && typeof this.meta.onFocus === 'function') this.meta.onFocus(this);
