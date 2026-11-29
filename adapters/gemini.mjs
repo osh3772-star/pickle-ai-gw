@@ -188,6 +188,10 @@ export class GeminiAdapter extends ProviderAdapter {
     this.appWaitMs = num('AI_GW_APP_WAIT_MS', 20000);
     this.menuWaitMs = num('AI_GW_MENU_MS', 2500);
     this.sendWaitMs = num('AI_GW_SEND_MS', 10000);
+    // One cap for "wait for the answer": the in-page loop stops just inside it
+    // and the bridge call gets it plus a small margin (2026-11-30, see
+    // waitForCompletion). Raise it for a long answer; lower it in tests.
+    this.completionCapMs = num('AI_GW_COMPLETION_MS', 120000);
     this.modeAttempts = Math.max(1, num('AI_GW_MODE_ATTEMPTS', 3));
     this.chunkSize = Math.max(200, num('AI_GW_CHUNK', 1800));
     this.strictVersion = String(process.env.AI_GW_STRICT_VERSION ?? '1') !== '0';
@@ -366,6 +370,25 @@ __aiGwEmit({ ok: true, cleared: __r.cleared });
   async readMode(phaseName) {
     const facts = await this.probe(phaseName);
     return { facts, label: this.labelOf(facts.mode), parsed: parseModeLabel(this.labelOf(facts.mode)) };
+  }
+
+  // The consent click can re-render (or reload) the app: measured 2026-11-30, the
+  // pill was gone for the first seconds after [확인] and the run read
+  // `switchers=0` and ended F-MODEL. So the wait after the press is for the app
+  // shell (editor AND mode pill), inside the page, and a document that swapped
+  // under the evaluate is not a failure: sleep and ask again once.
+  async settleAfterConsent(phaseName) {
+    const budget = Math.min(15000, this.appWaitMs);
+    for (let i = 0; i < 2; i++) {
+      try {
+        await this.waitInPage(phaseName + ':' + i, 'app', budget);
+        return true;
+      } catch (e) {
+        this.ctx.log({ level: 'debug', msg: 'consent_settle_retry', phase: phaseName, attempt: i, error: String((e && e.message) || e).slice(0, 160) });
+        await sleep(800);
+      }
+    }
+    return false;
   }
 
   // Press the consent banner's own confirm button, once, and say what happened
@@ -663,7 +686,7 @@ if (!__row) {
     const consent = await this.dismissConsent('consent_probe');
     if (consent && consent.clicked) {
       log.push({ step: 'consent_dismissed', selector: consent.selector, label: consent.label });
-      await sleep(500);
+      await this.settleAfterConsent('consent_settle');
     } else if (consent && consent.found) {
       log.push({ step: 'consent_left_alone', reason: consent.reason, buttons: (consent.buttons || []).slice(0, 6) });
     }
@@ -679,7 +702,7 @@ if (!__row) {
       const again = await this.dismissConsent('consent_retry');
       if (again && again.clicked) {
         log.push({ step: 'consent_dismissed_retry', selector: again.selector, label: again.label });
-        await sleep(500);
+        await this.settleAfterConsent('consent_settle_retry');
         state = await this.readModeState('mode_read_after_consent', wanted);
       }
     }
@@ -919,8 +942,15 @@ if (__r.ok) {
   // ---------------------------------------------------------------- 4. answer
   async waitForCompletion({ turnsBefore = 0, lenBefore = 0 } = {}) {
     const started = Date.now();
+    // The in-page loop and the bridge call that carries it must share ONE cap:
+    // measured 2026-11-30, the loop was allowed ~178s while the phase's own
+    // timeout was 120s, so a slow answer ended as `bridge_timeout` /
+    // `outcome: unknown` with no chars, turns or stop evidence instead of this
+    // command's own F-TIMEOUT/response_timeout. The loop now stops ~8s before the
+    // cap and the bridge gets cap+6s, so the answer that exists is reported.
+    const cap = Math.max(10000, Number(this.completionCapMs) || 120000);
     const left = Math.max(2000, this.ctx.deadline - Date.now() - 1500);
-    const budget = Math.max(2000, Math.min(left, this.ctx.timeoutMs));
+    const budget = Math.max(2000, Math.min(left, cap - 8000));
     // Sampling happens inside the page: one document, one acquire, no
     // stopLoading between samples. A Node-side loop here aborted the app's own
     // streaming fetch on every poll (see waitInPage).
@@ -955,7 +985,7 @@ while (true) {
 }
 __aiGwEmit({ ok: true, done: __done, facts: __facts, samples: __samples, chars: String(__facts && __facts.lastText || '').length, turns: Number(__facts && __facts.turns || 0), stop_seen: __stopSeen, stable_ms: __stableSince ? Date.now() - __stableSince : 0 });
 `;
-    const r = await this.phase('completion', body, { timeoutMs: Math.min(120000, budget + 10000) });
+    const r = await this.phase('completion', body, { timeoutMs: Math.min(cap + 6000, budget + 10000) });
     const facts = r.facts || {};
     if (authLike(facts) && !facts.editor) {
       fail(STATUS.AUTH, 'session_lost_during_response', { url: facts.url });

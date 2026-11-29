@@ -136,6 +136,7 @@ node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.m
 | `AI_GW_OUT_DIR` | `<ai-gw>/out` | `-o` 없을 때 저장 디렉터리 |
 | `AI_GW_POLL_MS` | 700 | 완료 폴링 간격 |
 | `AI_GW_STABLE_MS` | 1500 | 본문 안정 판정 시간 |
+| `AI_GW_COMPLETION_MS` | 120000 | 답변 대기 상한(페이지 루프와 브리지 호출이 같은 값을 나눠 쓴다). 긴 답변이면 올린다 |
 | `AI_GW_APP_SETTLE_MS` | 1000 | 앱 로드 후 대기 |
 | `AI_GW_APP_WAIT_MS` | 20000 | 앱 셸(입력창/모드버튼/로그인 신호) 대기 상한 |
 | `AI_GW_MENU_MS` | 2500 | 모드 메뉴 열림 대기 |
