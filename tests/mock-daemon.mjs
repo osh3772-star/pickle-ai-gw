@@ -22,6 +22,8 @@
 //   stopForever: true      generation never ends (→ F-TIMEOUT)
 //   sendNoop: true         the send button does nothing (→ send_not_observed)
 //   answer: tree spec      what the assistant answer contains
+//   hideSpaceMethods: [..] the daemon does not offer these space calls (contract drift)
+//   statusProtocol / statusVersion / statusMethods: what `status` advertises
 //
 // The same file doubles as the "browser" state: keep-alive/tab reuse is visible
 // because page state survives between runs until finish() closes the tab.
@@ -402,23 +404,41 @@ function getPage(label) {
   return pages.get(key);
 }
 
-const space = {
-  id: 1,
-  name: 'mock-space',
-  async acquirePage(label) {
-    const key = String(label || 'main');
-    return new FakePage(getPage(key), key);
-  },
-  async newPage(label) { return this.acquirePage(label); },
-  async pages() { return []; },
-  async finish({ keep = [] } = {}) {
-    const keepLabels = new Set((keep || []).map((p) => (p && p.label) || p));
-    for (const label of [...pages.keys()]) {
-      if (!keepLabels.has(label)) pages.delete(label);
-    }
-    return {};
-  },
-};
+// Spaces are keyed by name, like the real daemon: a probe asking for its own
+// space name must not see (or finish) another run's pages.
+const spaces = new Map();
+function taskSpace(name) {
+  const key = String(name);
+  if (!spaces.has(key)) spaces.set(key, makeSpace(key));
+  return spaces.get(key);
+}
+
+function makeSpace(name) {
+  const own = new Map(); // label -> FakePage for this space
+  const space = {
+    id: spaces.size + 1,
+    name,
+    async acquirePage(label) {
+      const key = String(label || 'main');
+      if (!own.has(key)) own.set(key, new FakePage(getPage(key), key));
+      return own.get(key);
+    },
+    async newPage(label) { return this.acquirePage(label); },
+    async pages() { return [...own.values()]; },
+    async finish({ keep = [] } = {}) {
+      const keepLabels = new Set((keep || []).map((p) => (p && p.label) || p));
+      for (const label of [...own.keys()]) {
+        if (!keepLabels.has(label)) { own.delete(label); pages.delete(label); }
+      }
+      return {};
+    },
+  };
+  // Scenario knob: pretend the daemon is a different generation and does not
+  // offer these calls (e.g. hideSpaceMethods: ['acquirePage']).
+  for (const m of sc.hideSpaceMethods || []) delete space[m];
+  Object.defineProperty(space, '__pages', { value: own, enumerable: false });
+  return space;
+}
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
@@ -444,14 +464,22 @@ const server = createServer((sock) => {
       };
       try {
         const fn = new AsyncFunction('taskSpace', 'claimTaskSpace', 'console', msg.script || '');
-        await fn(async () => space, async () => space, con);
+        await fn(async (n) => taskSpace(n), async (n) => taskSpace(n), con);
         done(0);
       } catch (e) {
         emit('err', 'mock-daemon: ' + String((e && e.stack) || e).slice(0, 2000) + '\n');
         done(1);
       }
     } else if (msg.type === 'status') {
-      emit('out', JSON.stringify({ daemon: 'up', pid: process.pid, chrome: 'up', port: 0, profile: '(mock)', pages: pages.size }) + '\n');
+      const out = {
+        daemon: 'up', pid: process.pid, chrome: 'up', port: 0, profile: '(mock)',
+        spaces: [...spaces.values()].map((s) => ({ id: s.id, name: s.name, pages: s.__pages.size })),
+      };
+      // Scenario knobs that model a daemon reporting its own surface/version.
+      if (sc.statusProtocol) out.protocol = sc.statusProtocol;
+      if (sc.statusVersion) out.version = sc.statusVersion;
+      if (sc.statusMethods) out.methods = sc.statusMethods;
+      emit('out', JSON.stringify(out) + '\n');
       done(0);
     } else if (msg.type === 'stop') {
       done(0);

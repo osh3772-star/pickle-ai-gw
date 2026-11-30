@@ -20,6 +20,7 @@ await runSuite('contract', async (t) => {
   t.eq(STATUS.BUSY, 'F-BUSY', 'status: F-BUSY');
   t.eq(STATUS.NET, 'F-NET', 'status: F-NET');
   t.eq(STATUS.BADARG, 'F-BADARG', 'status: F-BADARG');
+  t.eq(STATUS.INCOMPAT, 'F-INCOMPAT', 'status: F-INCOMPAT');
 
   t.eq(exitCodeFor(STATUS.OK), 0, 'exit: ok is 0');
   t.eq(exitCodeFor(STATUS.AUTH), 10, 'exit: auth is 10');
@@ -28,8 +29,9 @@ await runSuite('contract', async (t) => {
   t.eq(exitCodeFor(STATUS.BUSY), 4, 'exit: busy is 4');
   t.eq(exitCodeFor(STATUS.NET), 13, 'exit: net is 13');
   t.eq(exitCodeFor(STATUS.BADARG), 2, 'exit: badarg is 2');
+  t.eq(exitCodeFor(STATUS.INCOMPAT), 18, 'exit: incompat is 18');
   t.eq(exitCodeFor('nonsense'), 1, 'exit: unknown is 1');
-  t.eq(Object.keys(EXIT).length, 11, 'exit: all statuses have a code');
+  t.eq(Object.keys(EXIT).length, 12, 'exit: all statuses have a code');
 
   t.eq(formatValue('plain-value'), 'plain-value', 'value: bare when safe');
   t.eq(formatValue('has space'), '"has space"', 'value: quoted when not');
