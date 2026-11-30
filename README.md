@@ -282,3 +282,8 @@ PICKLE_ULTRA_PROFILE=/workspace/pickle-ultra/.state/profile \
 - `pickle-ultra`의 `cdp-daemon`이 `status` 응답에 자기 `protocol`·`version`과 지원 메서드 목록
   (`methods: {globals, space, page}`)을 실어 주면 이 계약 검사가 추측 없이 status만으로 판정합니다.
   (지금은 데몬 안에서 읽기 전용 프로브로 확인합니다. Ultra 저장소는 이 작업에서 건드리지 않았습니다.)
+- 2026-11-30 라이브 확인: 경량 빌드(`/workspace/pickle-ultra`)의 `cdp-daemon` `UBSpace`에 `acquirePage(label)`
+  (`page(label)` 별칭)를 추가해 계약(`space.acquirePage`)을 데몬 쪽에서 만족시켰습니다(백업
+  `bin/cdp-daemon.mjs.bak-20261130-shim`). 그 뒤 `ai-gw doctor` `checks=10 fail=0 warn=1`(daemon-contract ok)와
+  `ai-gw ask` `status=ok model=4-neon reasoning=high` 2회를 실제 프로필로 확인했습니다.
+  남은 항목은 위의 `status.methods` 광고입니다.
