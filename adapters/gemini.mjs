@@ -17,6 +17,7 @@
 // timeout, so the live verification step (README §Live check) can be done in
 // minutes.
 
+import { writeFileSync } from 'node:fs';
 import { ProviderAdapter } from './base.mjs';
 import { STATUS, ContractError, fail, sleep } from '../lib/contract.mjs';
 import {
@@ -138,6 +139,41 @@ export function authLike(facts) {
   if (facts.signIn && !facts.editor) return true;
   if (!facts.editor && /로그인이 필요|다시 로그인|Sign in to continue|로그인하고/i.test(String(facts.bodyText || ''))) return true;
   return false;
+}
+
+// What the app shows outside the answer. A body that is *only* one of these is
+// furniture the extraction grabbed by mistake; reporting it as `ok` would be a
+// silent wrong answer. Kept deliberately exact-match so a genuinely short answer
+// ("2026년 11월 30일 월요일입니다.") still passes.
+export const UI_LABELS = [
+  '자동 모드', '심층 분석', '높음', '매우 철저함', '확인', '동의', '복사', '좋아요', '싫어요', '공유',
+  '로그인', '더 많은 이용 권한을 얻으세요', 'Gemini', '제미나이', '새 채팅',
+  '메시지를 입력하세요', 'Gemini에게 물어보기', '무엇을 도와드릴까요?', '오늘', '어제', '대화 시작하기',
+];
+
+function normAnswerText(s) {
+  return String(s || '')
+    .replace(/\u00a0/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[.!?。？！\s]+$/, '')
+    .toLowerCase();
+}
+
+// '' when the body is plausible, else the reason status the caller fails with.
+export function answerSanity(markdown, prompt) {
+  const body = normAnswerText(markdown);
+  if (!body) return 'empty_response';
+  if (prompt && body === normAnswerText(prompt)) return 'prompt_echo';
+  for (let i = 0; i < UI_LABELS.length; i++) {
+    if (body === normAnswerText(UI_LABELS[i])) return 'ui_text_not_answer';
+  }
+  // 過단문: 공백·문장부호·기호를 뺐을 때 아무 글자/숫자도 남지 않으면 답변이 아니다.
+  //   임계값을 글자 수로 올리지 않는 이유: "네."나 "2026년 11월 30일 월요일입니다."처럼
+  //   진짜 짧은 답이 있다(2026-11-30 실제 답변). 걸러야 하는 건 길이가 아니라 내용이다.
+  const core = body.replace(/[\s\p{P}\p{S}]/gu, '');
+  if (!core) return 'body_too_short';
+  return '';
 }
 
 function normPromptText(s) {
@@ -864,6 +900,7 @@ if (__r.ok) {
   async submitPrompt(prompt) {
     const text = String(prompt ?? '');
     if (!text.trim()) fail(STATUS.BADARG, 'empty_prompt', {});
+    this.lastPrompt = text;
 
     let facts = await this.probe('submit_pre');
     if (authLike(facts)) fail(STATUS.AUTH, 'login_required', { url: facts.url });
@@ -1033,9 +1070,36 @@ __aiGwEmit({ ok: true, found: !!__r.found, selector: __r.selector || '', url: __
     const r = await this.phase('extract', body, {
       timeoutMs: Math.min(30000, Math.max(5000, this.ctx.deadline - Date.now())),
     });
-    if (!r.found) fail(STATUS.JS, 'response_not_found', { selectors: this.cfg.response.length });
+    if (!r.found) {
+      fail(STATUS.JS, 'response_not_found', {
+        selectors: this.cfg.response.length,
+        why: r.why || '',
+        outside_response: r.outside || 0,
+      });
+    }
+    // Selector work needs the real tree, not a guess from the Markdown (2026-11-30).
+    if (process.env.AI_GW_DUMP_TREE) {
+      try {
+        writeFileSync(process.env.AI_GW_DUMP_TREE, JSON.stringify({ selector: r.selector || '', url: r.url || '', tree: r.tree || null }, null, 1));
+      } catch (e) {
+        this.ctx.log({ level: 'warn', msg: 'dump_tree_failed', error: String((e && e.message) || e) });
+      }
+    }
     const markdown = treeToMarkdown(r.tree);
     if (!markdown.trim()) fail(STATUS.EMPTY, 'empty_response', { selector: r.selector || '' });
+    // A body the user did not ask for is worse than no body: "status=ok" over UI
+    // furniture is a silent wrong answer (2026-11-30 review). Two checks, both
+    // narrow enough that a legitimately short answer ("2026년 11월 30일…") passes:
+    //   * the body only echoes the prompt back,
+    //   * the body is one of the app's own labels (mode pill, composer hint, …).
+    const whyWrong = answerSanity(markdown, this.lastPrompt);
+    if (whyWrong) {
+      fail(STATUS.EMPTY, whyWrong, {
+        selector: r.selector || '',
+        chars: markdown.trim().length,
+        head: markdown.trim().slice(0, 120),
+      });
+    }
     return { markdown, chars: markdown.length, selector: r.selector || '' };
   }
 

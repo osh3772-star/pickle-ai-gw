@@ -45,6 +45,82 @@ await runSuite('dom2md', async (t) => {
   const plainFence = treeToMarkdown({ t: 'pre', c: [{ t: 'code', c: [T('echo hi\n')] }] });
   t.eq(plainFence, '```\necho hi\n```\n', 'code: no language');
 
+  // code-block component (2026-11-30 defect): Gemini wraps a code answer in
+  // <code-block><div.code-block><div.code-block-decoration><span>Python</span>
+  // <pre><code class=code-container><span.hljs-*>…</code>. The old serializer
+  // walked it inline, so the answer was stored as "Python" + `code` — the fence
+  // and the language were lost. The tree below is the measured shape.
+  const codeBlock = {
+    t: 'div',
+    a: { c: 'markdown' },
+    c: [
+      {
+        t: 'response-element',
+        c: [
+          {
+            t: 'code-block',
+            c: [
+              {
+                t: 'div',
+                a: { c: 'code-block' },
+                c: [
+                  {
+                    t: 'div',
+                    a: { c: 'formatted-code-block-internal-container' },
+                    c: [
+                      {
+                        t: 'div',
+                        a: { c: 'animated-opacity' },
+                        c: [
+                          { t: 'div', a: { c: 'code-block-decoration header-formatted' }, c: [{ t: 'span', c: [T('Python')] }, { t: 'div', a: { c: 'buttons' } }] },
+                          {
+                            t: 'pre',
+                            c: [
+                              {
+                                t: 'code',
+                                a: { c: 'code-container formatted' },
+                                c: [
+                                  { t: 'span', a: { c: 'hljs-built_in' }, c: [T('sum')] },
+                                  T('('),
+                                  { t: 'span', a: { c: 'hljs-built_in' }, c: [T('range')] },
+                                  T('('),
+                                  { t: 'span', a: { c: 'hljs-number' }, c: [T('1')] },
+                                  T(', '),
+                                  { t: 'span', a: { c: 'hljs-number' }, c: [T('11')] },
+                                  T('))\n'),
+                                ],
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      { t: 'p', c: [T('위 코드가 한 줄짜리 답니다.')] },
+    ],
+  };
+  t.eq(
+    treeToMarkdown(codeBlock),
+    '```python\nsum(range(1, 11))\n```\n\n위 코드가 한 줄짜리 답니다.\n',
+    'code: <code-block> component fenced, header label becomes the info string'
+  );
+
+  // A code-block without a header label still fences (language from the <code> class).
+  const codeBlockNoHeader = {
+    t: 'code-block',
+    c: [{ t: 'div', c: [{ t: 'pre', c: [{ t: 'code', a: { c: 'language-js' }, c: [T('let a = 1;\n')] }] }] }],
+  };
+  t.eq(treeToMarkdown(codeBlockNoHeader), '```js\nlet a = 1;\n```\n', 'code: component language from class');
+
+  // A header label is metadata, not body: it never survives as a paragraph of its own.
+  t.ok(!/^Python$/m.test(treeToMarkdown(codeBlock)), 'code: header label is not a body line');
+
   // lists
   const ul = treeToMarkdown({
     t: 'ul',
