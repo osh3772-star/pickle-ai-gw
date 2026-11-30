@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# ai-gw · bin/ai-gw-notes — the vault launcher (rebuild / search).
+#
+# Same node-resolution contract as bin/ai-gw: $AI_GW_NODE, then PATH, then the
+# bundled runtime. It exists so consulting the vault does not require knowing
+# where node lives — a scheduler that wants `ai-gw-notes search …` before waking
+# a browser should not fail on PATH.
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  DIR="$(cd -P "$(dirname "$SELF")" >/dev/null 2>&1 && pwd)"
+  SELF="$(readlink "$SELF")"
+  case "$SELF" in /*) ;; *) SELF="$DIR/$SELF" ;; esac
+done
+BIN_DIR="$(cd -P "$(dirname "$SELF")" >/dev/null 2>&1 && pwd)"
+ROOT="$(cd -P "$BIN_DIR/.." >/dev/null 2>&1 && pwd)"
+
+find_node() {
+  if [ -n "${AI_GW_NODE:-}" ]; then
+    if [ -x "$AI_GW_NODE" ]; then printf '%s\n' "$AI_GW_NODE"; return 0; fi
+    printf 'ai-gw-notes: AI_GW_NODE is set but not executable: %s\n' "$AI_GW_NODE" >&2
+    return 1
+  fi
+  if command -v node >/dev/null 2>&1; then command -v node; return 0; fi
+  local c
+  for c in \
+    /workspace/.tmp/node10/node-v22.23.5-linux-x64/bin/node \
+    /workspace/.tmp/node/node/bin/node \
+    "$ROOT/.runtime/bin/node" \
+    /usr/local/bin/node /usr/bin/node; do
+    if [ -x "$c" ]; then printf '%s\n' "$c"; return 0; fi
+  done
+  for c in /workspace/.tmp/node*/node-*/bin/node; do
+    if [ -x "$c" ]; then printf '%s\n' "$c"; return 0; fi
+  done
+  return 1
+}
+
+NODE_BIN="$(find_node || true)"
+if [ -z "${NODE_BIN:-}" ]; then
+  printf 'ai-gw-notes: no node runtime found — set AI_GW_NODE=/path/to/node (Node >= 22).\n' >&2
+  exit 17
+fi
+
+exec "$NODE_BIN" "$BIN_DIR/ai-gw-notes.mjs" "$@"

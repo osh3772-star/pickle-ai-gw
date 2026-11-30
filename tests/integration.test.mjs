@@ -5,10 +5,11 @@
 // gemini.google.com are replaced. What that buys: the phase order, the verdict
 // line, the exit code, the lock, the output file and the mode guard are all
 // exercised together, which is where a "works in pieces" gateway usually breaks.
-import { join } from 'node:path';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join, basename, relative, sep } from 'node:path';
+import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { runSuite } from './lib/assert.mjs';
 import { startMock, runCli, verdict, tempDir, cleanup, readIf, exists } from './lib/harness.mjs';
+import { rebuildIndex, writeNote } from '../lib/notes.mjs';
 
 const EXPECTED_MD = [
   '## 핵심 요약',
@@ -159,7 +160,7 @@ await runSuite('integration', async (t) => {
     t.eq(v.status, 'F-AUTH', 'auth-signedout: F-AUTH');
   });
 
-  // 8. a generation that never ends → F-TIMEOUT and a *.partial.md.
+  // 8. a generation that never ends → F-TIMEOUT and a partial in failed/.
   await withMock({ stopForever: true }, async ({ dir, stateDir, lockDir }) => {
     const out = join(dir, 'answer.md');
     const r = await runCli(['ask', '-p', 'x', '-o', out, '--timeout', '3'], { stateDir, lockDir });
@@ -168,8 +169,11 @@ await runSuite('integration', async (t) => {
     t.eq(v.status, 'F-TIMEOUT', 'timeout: F-TIMEOUT');
     t.eq(v.reason, 'response_timeout', 'timeout: reason');
     t.ok(!exists(out), 'timeout: no finished answer file');
-    const partial = join(dir, 'answer.partial.md');
-    t.ok(exists(partial), 'timeout: partial answer kept');
+    // A dead run's text belongs under failed/, never beside finished answers.
+    const partial = join(dir, 'failed', 'answer.partial.md');
+    t.ok(exists(partial), 'timeout: partial answer kept in failed/');
+    t.ok(!exists(join(dir, 'answer.partial.md')), 'timeout: no partial beside the answer file');
+    t.eq(v.partial, partial, 'timeout: verdict names the partial file');
     if (exists(partial)) t.contains(readFileSync(partial, 'utf8'), '핵심 요약', 'timeout: partial has the streamed body');
   });
 
@@ -305,5 +309,104 @@ await runSuite('integration', async (t) => {
     t.eq(dv.status, 'ok', 'doctor: status ok with daemon up');
     t.contains(d.stdout, 'check=daemon status=ok', 'doctor: daemon check ok');
     t.contains(d.stdout, 'check=adapters status=ok', 'doctor: adapters check ok');
+  });
+
+  // 20. the vault: a default ask leaves a note, a month MOC and a manifest —
+  // and the same question asked again is answered from the note, with the
+  // daemon already dead (that is the point: no cold start).
+  await withMock({}, async ({ dir, stateDir, lockDir, mock }) => {
+    const vault = join(dir, 'vault');
+    mkdirSync(vault, { recursive: true });
+    const env = { AI_GW_OUT_DIR: vault };
+
+    const r1 = await runCli(['ask', '-p', '노트 질문: 표로 정리해줘', '--timeout', '20'], { stateDir, lockDir, env });
+    const v1 = verdict(r1.stdout);
+    t.eq(r1.code, 0, 'vault: first ask exit 0');
+    t.eq(v1.status, 'ok', 'vault: first ask ok');
+    t.eq(v1.reused, undefined, 'vault: first ask is not a reuse');
+    t.ok(String(v1.out).includes('/notes/'), 'vault: out points into notes/', String(v1.out));
+    t.ok(!String(v1.out).includes('/failed/'), 'vault: out is not debris');
+
+    const notePath = String(v1.out);
+    const note = readFileSync(notePath, 'utf8');
+    t.ok(note.startsWith('---\n'), 'vault: note opens with frontmatter');
+    t.contains(note, 'provider: gemini', 'vault: provider recorded');
+    t.contains(note, 'model: 4-neon', 'vault: model recorded');
+    t.contains(note, 'reasoning: high', 'vault: reasoning recorded');
+    t.contains(note, 'status: ok', 'vault: status recorded');
+    t.contains(note, 'source: ai-gw', 'vault: source recorded');
+    t.contains(note, 'prompt: "노트 질문: 표로 정리해줘"', 'vault: the prompt is kept, colon quoted');
+    t.contains(note, '## 핵심 요약', 'vault: the answer body is the note body');
+    t.ok(/tags: \[gemini, 4-neon, high,/.test(note), 'vault: tags come from model and prompt', note.split('\n')[10]);
+
+    const relNote = relative(vault, notePath).split(sep).join('/');
+    const month = relNote.split('/')[1].slice(0, 7);
+    const manifestPath = join(vault, 'index', 'notes.manifest.json');
+    const mocPath = join(vault, 'index', month + '.md');
+    t.ok(exists(manifestPath), 'vault: manifest written');
+    t.ok(exists(mocPath), 'vault: month MOC written');
+    const mocText = readFileSync(mocPath, 'utf8');
+    t.contains(mocText, '[[' + basename(notePath, '.md') + ']] — 노트 질문: 표로 정리해줘', 'vault: MOC carries the wikilink and summary');
+    const man1 = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    t.eq(man1.count, 1, 'vault: manifest counts one note');
+    t.eq(man1.notes[0].path, relNote, 'vault: manifest path is vault-relative');
+    t.eq(man1.notes[0].id, basename(notePath, '.md'), 'vault: manifest id is the file name');
+    t.eq(man1.notes[0].prompt, '노트 질문: 표로 정리해줘', 'vault: manifest prompt is normalised');
+
+    // The browser is gone. The answer is not.
+    mock.stop();
+    const r2 = await runCli(['ask', '-p', '  노트 질문:   표로\n정리해줘  ', '--timeout', '20'], { stateDir, lockDir, env });
+    const v2 = verdict(r2.stdout);
+    t.eq(r2.code, 0, 'reuse: exit 0 with the daemon down');
+    t.eq(v2.status, 'ok', 'reuse: status ok');
+    t.eq(v2.reused, relNote, 'reuse: the verdict names the reused note');
+    t.eq(v2.out, notePath, 'reuse: the note itself is the answer');
+    t.eq(v2.turns, '0', 'reuse: no page turn');
+    t.eq(v2.attempts, '0', 'reuse: no mode reset');
+    const notesNow = readdirSync(join(vault, 'notes'), { recursive: true }).map(String).filter((f) => f.endsWith('.md'));
+    t.eq(notesNow.length, 1, 'reuse: no duplicate note');
+    t.eq(JSON.parse(readFileSync(manifestPath, 'utf8')).count, 1, 'reuse: manifest untouched');
+    t.eq(readFileSync(mocPath, 'utf8'), mocText, 'reuse: MOC untouched');
+
+    // A -o shape after a hit writes the body, not frontmatter.
+    const raw = join(dir, 'raw.md');
+    const r3 = await runCli(['ask', '-p', '노트 질문: 표로 정리해줘', '-o', raw, '--timeout', '20'], { stateDir, lockDir, env });
+    t.eq(r3.code, 0, 'reuse to -o: exit 0');
+    t.eq(verdict(r3.stdout).reused, relNote, 'reuse to -o: reuse still reported');
+    t.eq(readIf(raw), EXPECTED_MD, 'reuse to -o: the file is the answer body, verbatim');
+  });
+
+  // 20b. reuse does not become a lie: --no-reuse and --max-age 0 both ask the
+  // browser again, and a note older than the window is not an answer.
+  await withMock({}, async ({ dir, stateDir, lockDir }) => {
+    const vault = join(dir, 'vault');
+    mkdirSync(join(vault, 'notes'), { recursive: true });
+    const env = { AI_GW_OUT_DIR: vault };
+    const ask = (extra = []) => runCli(['ask', '-p', '같은 질문', '--timeout', '20', ...extra], { stateDir, lockDir, env });
+
+    const a = await ask();
+    t.eq(verdict(a.stdout).reused, undefined, 'no-reuse: first ask hits the browser');
+    const b = await ask(['--no-reuse']);
+    const vb = verdict(b.stdout);
+    t.eq(vb.status, 'ok', 'no-reuse: still ok');
+    t.eq(vb.reused, undefined, 'no-reuse: the note is ignored');
+    t.ne(vb.out, verdict(a.stdout).out, 'no-reuse: a second note is written');
+    const c = await ask(['--max-age', '0']);
+    t.eq(verdict(c.stdout).reused, undefined, 'max-age 0: reuse disabled');
+
+    // An old note: same question, 2 days old → outside the 24h window.
+    const oldVault = join(dir, 'old');
+    mkdirSync(oldVault, { recursive: true });
+    const at = new Date(Date.now() - 2 * 86400 * 1000);
+    const old = writeNote({ outRoot: oldVault, at, provider: 'gemini', model: '4-neon', reasoning: 'high', prompt: '지난 질문', chars: 3, body: '옛 답\n' });
+    rebuildIndex({ outRoot: oldVault });
+    const oldEnv = { AI_GW_OUT_DIR: oldVault };
+    const d = await runCli(['ask', '-p', '지난 질문', '--timeout', '20'], { stateDir, lockDir, env: oldEnv });
+    const vd = verdict(d.stdout);
+    t.eq(vd.status, 'ok', 'stale: asks the browser');
+    t.eq(vd.reused, undefined, 'stale: a 2-day-old note is not reused');
+    t.ne(vd.out, old.path, 'stale: a new note is written');
+    const man = JSON.parse(readFileSync(join(oldVault, 'index', 'notes.manifest.json'), 'utf8'));
+    t.eq(man.count, 2, 'stale: the vault now holds both answers');
   });
 });

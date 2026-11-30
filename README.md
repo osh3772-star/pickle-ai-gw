@@ -1,14 +1,18 @@
 # ai-gw — 멀티-AI 웹 게이트웨이
 
-여러 AI 웹 앱(Gemini · ChatGPT · Claude)에 **같은 계약**으로 질문하고, 답변을 Markdown 파일로 받는 게이트웨이입니다.
+여러 AI 웹 앱(Gemini · ChatGPT · Claude)에 **같은 계약**으로 질문하고, 답변을 **노트 볼트**(Obsidian식 MD)로 받는 게이트웨이입니다.
 1호 어댑터는 **Gemini `4 Neon` · `높음`** 으로, 프롬프트를 보내기 **직전에** 모드를 읽어 확인하고 다르면 메뉴로 재설정한 뒤 다시 읽어 확인합니다. 확인되지 않으면 **보내지 않고** `F-MODEL`로 끝납니다.
+같은 질문은 노트에서 먼저 찾고, 없을 때만 브라우저를 깨웁니다(`--reuse` 기본).
 
 ```
 /workspace/ai-gw
 ├── bin/ai-gw              실행 런처(셸) — node를 PATH 밖에서도 찾는다
+├── bin/ai-gw-notes        노트 볼트 런처 (rebuild / search, 브라우저 없음)
 ├── bin/ai-gw.mjs          프로세스 엔트리
 ├── lib/
 │   ├── contract.mjs       상태 코드 · 종료 코드 · 판정줄/JSON 출력
+│   ├── notes.mjs          노트 형식(frontmatter·slug) · 목차(MOC) · manifest · 검색 · 재사용
+│   ├── notes-cli.mjs      notes rebuild / notes search
 │   ├── lock.mjs           프로필당 1회 실행 파일 락 (O_EXCL · PID 검증 · 고아 락 회수)
 │   ├── cdp-bridge.mjs     pickle-ultra cdp-daemon.sock 프로토콜 클라이언트
 │   ├── compat.mjs         데몬 사양 계약 검사 (daemon-contract.json ↔ 실제 데몬)
@@ -26,7 +30,10 @@
 ├── tests/                 Chrome 없이 전체 검증 (mock daemon + fake DOM)
 ├── tools/live-check.sh    실브라우저 왕복 1회 검증 스크립트
 ├── deploy/                CDP 데몬 systemd 유닛 예시
-└── out/                   기본 산출물 디렉터리(AI_GW_OUT_DIR로 변경 가능)
+└── out/                   답변 볼트 기본 위치(AI_GW_OUT_DIR로 변경 가능)
+    ├── notes/<날짜>/      완성된 답변 노트만
+    ├── index/<YYYY-MM>.md 목차 노트(MOC) · notes.manifest.json
+    └── failed/           실패·타임아웃 부분 답변 (노트·목차에 섞이지 않음)
 ```
 
 ## 빠른 사용
@@ -37,11 +44,15 @@ cd /workspace/ai-gw
 ./bin/ai-gw providers
 ./bin/ai-gw doctor                       # 데몬/소켓/락/어댑터 점검
 
-./bin/ai-gw ask -p "질문"                 # out/<시각>-gemini.md 로 저장, 판정줄 출력
-./bin/ai-gw ask -f prompt.md -o answer.md --timeout 300
+./bin/ai-gw ask -p "질문"                 # out/notes/<날짜>/<시각>-gemini-<slug>.md 노트로 저장
+./bin/ai-gw ask -f prompt.md -o answer.md --timeout 300   # -o 파일 = 본문만 그대로
 ./bin/ai-gw ask -p "질문" --json          # 기계용 JSON 한 덩어리
 ./bin/ai-gw ask -p "질문" --stdout        # 답변 본문은 stdout, 판정줄은 stderr
 ./bin/ai-gw ask --provider chatgpt -p x   # F-UNSUPPORTED_YET (스켈레톤)
+
+# 볼트만 쓰는 명령 (데몬·브라우저를 건드리지 않는다)
+./bin/ai-gw notes search "표로 정리" --tag gemini   # 지난 답변 찾기
+./bin/ai-gw notes rebuild                            # 목차·manifest를 notes/에서 재생성
 
 # 셀 호출이 끝나면 자식 프로세스(데몬·Chrome)가 희수되는 샌드박스에서는 래퍼 하나로:
 ./bin/ai-gw-live ask -p "질문" --json    # 데몬 warm → ask → stop 자동
@@ -49,9 +60,13 @@ cd /workspace/ai-gw
 ```
 
 주요 옵션: `--provider gemini|chatgpt|claude`, `--model 4-neon`, `--reasoning high|standard|low|auto`,
-`-p/--prompt`, `-f/--prompt-file`(`-` = stdin), `-o/--out`, `--json`, `--stdout`,
+`-p/--prompt`, `-f/--prompt-file`(`-` = stdin), `-o/--out`,
+`--no-reuse` / `--reuse` / `--max-age 24h`, `--json`, `--stdout`,
 `--state-dir`(기본 `/workspace/pickle-ultra/.state`), `--timeout <초>`(기본 180),
 `--keep-alive`, `--new-chat`, `--lock-dir`, `--space`.
+
+`-o`의 두 가지 뜻: **`.md` 파일 경로**면 답변 본문만 그 파일에 그대로 쓰고(파이프용, frontmatter 없음),
+**디렉터리**(끝 `/` 또는 실제 디렉터리)면 그 디렉터리를 볼트 루트로 보고 `notes/`·`index/`를 만듭니다.
 
 ## 판정과 종료 코드
 
@@ -73,14 +88,91 @@ cd /workspace/ai-gw
 판정줄 예:
 
 ```
-status=ok provider=gemini model=4-neon reasoning=high ms=8456 mode="4 Neon · 높음" attempts=1 turns=1 chars=5321 out=/workspace/ai-gw/out/20261129-180012-gemini.md
+status=ok provider=gemini model=4-neon reasoning=high ms=8456 mode="4 Neon · 높음" attempts=1 turns=1 chars=5321 out=/workspace/ai-gw/out/notes/2026-11-30/180012-gemini-질문-앞부분.md
+status=ok provider=gemini model=4-neon reasoning=high ms=3 reused=notes/2026-11-30/180012-gemini-질문-앞부분.md out=/workspace/ai-gw/out/notes/2026-11-30/180012-gemini-질문-앞부분.md
 status=F-MODEL provider=gemini model=4-neon reasoning=high ms=5210 reason=mode_not_applied
 status=F-INCOMPAT reason=daemon_contract_mismatch missing=space.acquirePage fix="missing space.acquirePage — daemon offers space={constructor,finish,newPage,page} page=unverified; update pickle-ultra …"
 ```
 
-`--json`은 같은 정보를 `{ok,status,provider,model,reasoning,ms,reason,out,chars,turns,warnings,detail}`로 냅니다.
+`--json`은 같은 정보를 `{ok,status,provider,model,reasoning,ms,reason,out,reused,chars,turns,warnings,detail}`로 냅니다.
+`reused`가 있으면 이 답변은 **브라우저를 건드리지 않았습니다**(`turns=0`, `attempts=0`).
 
-### 데몬 사양 계약 (`F-INCOMPAT`)
+## 답변 보관소 — 노트 볼트
+
+답변은 평면 `out/*.md`가 아니라 **Obsidian식 노트**로 쌓입니다. 앱은 들이지 않고 규칙만 빌렸습니다:
+frontmatter · 위키링크 · 달마다 목차 노트. 목적은 두 가지입니다 — 사람에게는 읽히는 노트,
+LLM에게는 **꺼내 쓰기 쉬운 기억**.
+
+```
+out/
+├── notes/2026-11-30/211501-gemini-lms-강의-자동-재생-스크립트에서-재생-속도-고정하는-법-예제로.md
+├── index/2026-11.md            그 달 노트 목차(MOC)
+├── index/notes.manifest.json   기계용 색인(아래)
+└── failed/…partial.md          실패·타임아웃 부분 답변 — 노트·목차에 절대 들어가지 않는다
+```
+
+노트 한 장의 앞부분:
+
+```markdown
+---
+id: 211501-gemini-lms-강의-자동-재생-스크립트에서-재생-속도-고정하는-법-예제로
+type: note
+date: 2026-11-30T21:15:01+09:00
+provider: gemini
+model: 4-neon
+reasoning: high
+ms: 8456
+chars: 5321
+status: ok
+prompt: "LMS 강의 자동 재생 스크립트에서 재생 속도 고정하는 법: 예제로"
+tags: [gemini, 4-neon, high, lms, 강의, 자동]
+source: ai-gw
+schema: note/1
+---
+```
+
+- **파일명** `notes/<YYYY-MM-DD>/<HHMMSS>-<provider>-<slug>.md` — slug는 프롬프트 앞부분(소문자·공백→하이픈,
+  한글 그대로, 40자 제한, 빈 프롬프트는 `note`). 같은 초·같은 질문이면 `-2`가 붙습니다(덮어쓰지 않는다).
+- **frontmatter**는 한 줄 스칼라만 씁니다. 콜론·따옴표·줄바뀔이 있는 프롬프트는 JSON 문자열로 인용되어
+  손실 없이 왕복합니다.
+- **목차** `index/<YYYY-MM>.md` — 그 달 노트를 `- [[노트파일명]] — 프롬프트 앞 60자`로 나열합니다.
+  순서는 날짜, 같은 초는 이름순. 다시 만들어도 **같은 바이트**가 나옵니다(idempotent).
+- **manifest** `index/notes.manifest.json` — `{id, path, date, provider, model, reasoning, status, chars, tags, prompt, prompt_short}`.
+  `prompt`는 재사용 비교용 정규화 문자열(공백 합침·소문자), `prompt_short`는 사람이 보는 60자 요약입니다.
+  파일 배치를 바꾸지 않고 뒤에 임베딩 인덱스를 얹을 수 있게 하려고, 경로는 볼트 기준 상대경로로 고정했습니다 —
+  임베딩 계층은 `manifest.notes[].path`를 읽어 벡터를 자기 `embeddings/`에 두고 `id`로 잇기만 하면 됩니다.
+- **재생성** `bin/ai-gw-notes rebuild` (또는 `ai-gw notes rebuild`) — `notes/`에서 목차·manifest를 언제든
+  다시 만듭니다. 노트가 사라진 달의 MOC는 지우고, 우리 frontmatter가 없는 `.md`와 `failed/`는 건너뜁니다.
+  판정줄은 `status=ok notes=N months=M removed=R`.
+- **검색** `ai-gw notes search "<질의>" [--tag t]... [--limit N]` — 단어를 모두 만족(AND)하는 노트만,
+  최신순. 본문 일치 줄을 먼저 보여주고, 본문에 없을 때만 frontmatter 줄을 인용합니다. 출력은
+  판정줄 하나로 끝나는 조용한 텍스트라 그대로 인용할 수 있습니다.
+
+```
+$ ai-gw notes search "재생 속도" --tag 4-neon
+notes/search q="재생 속도" terms=2 scanned=2 hits=1
+path: notes/2026-11-30/211501-gemini-lms-강의-자동-재생-스크립트에서-재생-속도-고정하는-법-예제로.md
+date: 2026-11-30T21:15:01+09:00 provider=gemini model=4-neon reasoning=high status=ok
+prompt: LMS 강의 자동 재생 스크립트에서 재생 속도 고정하는 법: 예제로
+line 22: - 확장 프로그램
+
+status=ok hits=1 scanned=2
+```
+
+## 먼저 노트에서, 없을 때만 Gemini (`--reuse`)
+
+콜드 스타트를 피하는 것이 목적입니다. `ask`는 락·소켓·브라우저를 건드리기 **전에** 볼트를 봅니다.
+프롬프트(공백·줄바꿈·대소문자 무시)와 `provider`·`model`·`reasoning`이 모두 같고, `status: ok`인 노트가
+유효기간 안에 있으면 **그 노트를 답으로 돌려주고 끝납니다**: `status=ok`, `reused=<노트 경로>`, `ms`는 조회
+시간만, 데몬 기동·Gemini 호출 **0회**.
+
+- 기본 유효기간 **24시간** — `--max-age 90m` / `24h` / `7d`로 조정, `0`이면 재사용 안 함.
+- `--no-reuse`는 같은 질문이라도 브라우저에 다시 묻습니다(그 답은 새 노트로 남습니다).
+- 재사용은 노트를 새로 만들지 않고 목차·manifest도 건드리지 않습니다(같은 답이 두 장 쌓이지 않는다).
+- 오래된 노트는 재사용하지 않고 새로 물은 뒤 새 노트로 남깁니다(옛 노트는 그대로).
+- `-o <파일>.md`에 재사용이 걸리면 그 파일에는 **본문만** 쓰고, 판정줄에는 `reused=`가 그대로 남습니다.
+
+## 데몬 사양 계약 (`F-INCOMPAT`)
 
 `lib/daemon-contract.json`에는 게이트웨이가 데몬에 **실제로 쓰는 것만** 데이터로 들어 있습니다 — 프로토콜 id,
 최소 Ultra 트리 날짜, 필요한 전역/`space`/`page` 메서드 이름. 데몬이 up이면 `doctor`와 `ask` 앞단이 이 계약을
@@ -93,8 +185,9 @@ Chrome을 띄우지 않고, 페이지가 없으면 `page` 표면만 `unverified`
 ## 실행 순서 (왜 이 순서인가)
 
 ```
-락 → 데몬 연결 → checkAuth → (--new-chat) → ensureModelAndReasoning
-   → submitPrompt(삽입 검증 → 전송 관찰) → waitForCompletion → extractMarkdown → 파일 저장
+[볼트 재사용 조회 → 히트면 끝] → 락 → 데몬 연결 → checkAuth → (--new-chat)
+   → ensureModelAndReasoning → submitPrompt(삽입 검증 → 전송 관찰)
+   → waitForCompletion → extractMarkdown → 노트 저장 → 목차·manifest 갱신
 ```
 
 - **락**: 브라우저 하나에 실행 하나. 두 게이트웨이가 동시에 렌더러를 요구하면 이 컨테이너의
@@ -120,7 +213,7 @@ Chrome을 띄우지 않고, 페이지가 없으면 `page` 표면만 `unverified`
 - **전송 관찰**: 클릭/Enter 후 턴 수 증가·편집기 비움·중지버튼 중 하나가 보여야 성공.
   아무 일도 없으면 `F-JS/send_not_observed` — 재전송(중복 질문)은 하지 않습니다.
 - **완료 판정**: 중지 버튼 소멸 **그리고** 본문 길이가 `AI_GW_STABLE_MS`(기본 1.5s) 동안 불변,
-  3회 이상 표본. 시간 초과면 `F-TIMEOUT` + `*.partial.md` 보존.
+  3회 이상 표본. 시간 초과면 `F-TIMEOUT` + `out/failed/*.partial.md` 보존(노트로는 안 들어간다).
 - **추출**: 복사 버튼/클립보드 대신 DOM을 JSON 트리로 직렬화하고 노드에서 Markdown으로 변환합니다
   (제목·문단·중첩목록·코드펜스·표·인용·링크·강조). 페이지 쪽은 태그/속성/텍스트만 옮기고,
   실제 변환 규칙은 브라우저 없이 테스트됩니다.
@@ -151,7 +244,7 @@ node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.m
 | `AI_GW_STATE_DIR` | `/workspace/pickle-ultra/.state` | 브라우저 상태 디렉터리 |
 | `AI_GW_LOCK_DIR` | `<ai-gw>/.run/locks` | 락 디렉터리 |
 | `AI_GW_NODE` | — | node 실행 파일 강제 지정 |
-| `AI_GW_OUT_DIR` | `<ai-gw>/out` | `-o` 없을 때 저장 디렉터리 |
+| `AI_GW_OUT_DIR` | `<ai-gw>/out` | 답변 볼트 루트(`-o` 없을 때). `notes/`·`index/`·`failed/`가 그 아래 생긴다 |
 | `AI_GW_POLL_MS` | 700 | 완료 폴링 간격 |
 | `AI_GW_STABLE_MS` | 1500 | 본문 안정 판정 시간 |
 | `AI_GW_COMPLETION_MS` | 120000 | 답변 대기 상한(페이지 루프와 브리지 호출이 같은 값을 나눠 쓴다). 긴 답변이면 올린다 |
@@ -168,7 +261,7 @@ node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.m
 ```bash
 bash tests/run-tests.sh            # 전체 (Chrome·네트워크·pickle-ultra 수정 없음)
 bash tests/run-tests.sh --list     # 스위트 목록
-bash tests/run-tests.sh --only gemini... (mode, dom2md, serialize, lock, contract, args, bridge, integration, compat)
+bash tests/run-tests.sh --only <이름,이름>  (mode, dom2md, serialize, extract, lock, contract, args, bridge, integration, notes, compat, consent)
 ```
 
 구성:
@@ -182,9 +275,12 @@ bash tests/run-tests.sh --only gemini... (mode, dom2md, serialize, lock, contrac
 - `serialize` — 실제 직렬화 함수 소스를 fake DOM에 실행해 왕복 확인, UI 버튼 제외 확인
 - `lock` — 경합/죽은 PID/만료 TTL/반쯤 쓰인 락/프로필 격리
 - `bridge` — 소켓 프로토콜, 페이지 예외 표면화, 타임아웃 `outcome=unknown`, 데몬 없음 `F-NET`
-- `integration` — 실제 CLI 프로세스로 19개 시나리오: 정상/모드 재설정/모드 고착/모드 버튼 없음/
-  로그인 필요/세션 없음/응답 타임아웃+부분파일/전송 안 됨/긴 프롬프트/`--json`/`--stdout`/
-  `--keep-alive`/스켈레톤/데몬 없음/락 경합/인자 오류/providers/doctor
+- `integration` — 실제 CLI 프로세스로 시나리오: 정상/모드 재설정/모드 고착/모드 버튼 없음/
+  로그인 필요/세션 없음/응답 타임아웃+부분파일(`failed/`)/전송 안 됨/긴 프롬프트/`--json`/`--stdout`/
+  `--keep-alive`/스켈레톤/데몬 없음/락 경합/인자 오류/providers/doctor/노트 볼트 생성·목차·manifest·재사용
+- `notes` — 노트 형식: slug 규칙, frontmatter 왕복(콜론·따옴표·줄바꿈, 숫자·불리언 인용), 목차 재생성
+  idempotent, manifest 내용, 검색(히트·미스·AND·태그·본문 우선), 재사용 히트/미스(모델·나이·status),
+  `failed/` 분리
 - `compat` — 데몬 사양 계약: 정상/`space.acquirePage` 누락/프로토콜·버전 불일치/status가 광고한 메서드 목록/
   페이지 표면 미확인/데몬 없음이 `F-INCOMPAT`이 아니라 `F-NET`인지
 
@@ -279,7 +375,8 @@ PICKLE_ULTRA_PROFILE=/workspace/pickle-ultra/.state/profile \
   브라우저 프로필은 pickle-ultra가 관리합니다.
 - **pickle-ultra 트리는 읽기 전용 참조**입니다(소켓 규약 확인용). 산출물·락·로그를 그 안에 쓰지 않습니다.
 - 자식 프로세스로 Chrome을 띄우지 않습니다(격리 규칙 + 스레드 한도).
-- 실행 중 만든 파일은 `out/*.md`(0600), 락(0600), `.partial.md`(0600)뿐입니다.
+- 실행 중 만든 파일은 `out/notes/*.md`·`out/index/*`(0600), 락(0600), 실패한 실행의 `out/failed/*.partial.md`(0600)뿐입니다.
+  개인정보·자격증명은 노트에 쓰지 않습니다(게이트웨이는 비밀값을 읽지 않는다).
 
 ## Ultra 쪽 후속
 

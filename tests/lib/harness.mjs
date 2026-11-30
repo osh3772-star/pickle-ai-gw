@@ -74,11 +74,12 @@ export async function startMock({ stateDir, scenario = {} }) {
   };
 }
 
-export function runCli(args, { stateDir, lockDir, env = {}, timeout = 60000 } = {}) {
+export function runCli(args, { stateDir, lockDir, env = {}, timeout = 60000, outDir } = {}) {
   const fullEnv = { ...process.env, ...FAST_ENV, ...env };
-  // Keep the product's out/ directory clean: a test's default output path is
-  // not a deliverable.
-  if (!fullEnv.AI_GW_OUT_DIR) fullEnv.AI_GW_OUT_DIR = join(tmpdir(), 'ai-gw-test-out');
+  // Every run gets its own vault unless the caller names one. The vault is a
+  // cache now (`--reuse`), and a shared cache would let one case answer another
+  // case's question — the test would pass for the wrong reason.
+  if (!fullEnv.AI_GW_OUT_DIR) fullEnv.AI_GW_OUT_DIR = outDir || mkdirSyncSafe('ai-gw-test-out-');
   if (stateDir) fullEnv.AI_GW_STATE_DIR = stateDir;
   if (lockDir) fullEnv.AI_GW_LOCK_DIR = lockDir;
   return new Promise((resolveP) => {

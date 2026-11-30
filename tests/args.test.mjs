@@ -57,4 +57,24 @@ await runSuite('args', async (t) => {
 
   const spaced = parseArgs(['ask', '--prompt', '--not-a-flag']);
   t.eq(spaced.error.reason, 'missing_value', 'parse: a flag-looking next token is not swallowed as a prompt');
+
+  // The vault subcommands take positionals; `ask` still does not.
+  const notes = parseArgs(['notes', 'search', '표로', '정리', '--tag', 'gemini', '--limit', '5']);
+  t.eq(notes.error, null, 'parse: notes search accepts positionals');
+  t.eq(notes.command, 'notes', 'parse: notes command');
+  t.eq(notes.opt.positionals, ['search', '표로', '정리'], 'parse: notes keeps the verb and every query word');
+  t.eq(notes.opt.tags, ['gemini'], 'parse: --tag');
+  t.eq(notes.opt.limit, 5, 'parse: --limit');
+  const twoTags = parseArgs(['notes', 'search', 'x', '--tag', 'a', '--tag', 'b,c']);
+  t.eq(twoTags.opt.tags, ['a', 'b', 'c'], 'parse: --tag repeats and splits commas');
+
+  const reuse = parseArgs(['ask', '-p', 'x']);
+  t.eq(reuse.opt.reuse, true, 'parse: reuse is the default');
+  t.eq(reuse.opt.maxAgeS, 86400, 'parse: default reuse window is 24h');
+  t.eq(parseArgs(['ask', '-p', 'x', '--no-reuse']).opt.reuse, false, 'parse: --no-reuse');
+  t.eq(parseArgs(['ask', '-p', 'x', '--max-age', '90m']).opt.maxAgeS, 5400, 'parse: --max-age minutes');
+  t.eq(parseArgs(['ask', '-p', 'x', '--max-age', '7d']).opt.maxAgeS, 604800, 'parse: --max-age days');
+  t.eq(parseArgs(['ask', '-p', 'x', '--max-age', '0']).opt.maxAgeS, 0, 'parse: --max-age 0 is allowed');
+  t.eq(parseArgs(['ask', '-p', 'x', '--max-age', 'soon']).error.reason, 'invalid_max_age', 'parse: bad duration rejected');
+  t.eq(parseArgs(['ask', '-p', 'x', '--limit', '0']).error.reason, 'invalid_limit', 'parse: --limit 0 rejected');
 });
