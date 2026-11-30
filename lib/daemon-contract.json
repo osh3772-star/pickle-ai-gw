@@ -1,0 +1,16 @@
+{
+  "name": "ai-gw ↔ pickle-ultra cdp-daemon",
+  "protocol": "pickle-ultra-cdp-daemon/ndjson-v1",
+  "min_ultra_version": "2026-11-29",
+  "message_types": ["run", "status"],
+  "globals": ["taskSpace"],
+  "space": ["acquirePage", "finish"],
+  "page": ["evaluate", "goto", "click", "press", "focus", "typeText"],
+  "note": [
+    "Only what the gateway actually calls: lib/cdp-bridge.mjs (taskSpace → space.acquirePage → space.finish)",
+    "and the page calls made from adapters/gemini.mjs. Adding a name here is a claim that removing it",
+    "from pickle-ultra breaks ai-gw, so nothing speculative goes in this file.",
+    "min_ultra_version is the pickle-ultra tree date the gateway was written against; the daemon does",
+    "not report a version yet, so it is checked only when status carries one (see status.version)."
+  ]
+}
