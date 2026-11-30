@@ -138,15 +138,22 @@ schema: note/1
 - **목차** `index/<YYYY-MM>.md` — 그 달 노트를 `- [[노트파일명]] — 프롬프트 앞 60자`로 나열합니다.
   순서는 날짜, 같은 초는 이름순. 다시 만들어도 **같은 바이트**가 나옵니다(idempotent).
 - **manifest** `index/notes.manifest.json` — `{id, path, date, provider, model, reasoning, status, chars, tags, prompt, prompt_short}`.
-  `prompt`는 재사용 비교용 정규화 문자열(공백 합침·소문자), `prompt_short`는 사람이 보는 60자 요약입니다.
+  `prompt`는 재사용 비교용 정규화 문자열(**공백·줄바꿈만 합침, 대소문자 유지**), `prompt_short`는 사람이 보는 60자 요약입니다.
   파일 배치를 바꾸지 않고 뒤에 임베딩 인덱스를 얹을 수 있게 하려고, 경로는 볼트 기준 상대경로로 고정했습니다 —
   임베딩 계층은 `manifest.notes[].path`를 읽어 벡터를 자기 `embeddings/`에 두고 `id`로 잇기만 하면 됩니다.
+  `version`은 2입니다(1은 프롬프트를 소문자로 저장했음). 1짜리 manifest를 만나면 재사용 판단은 manifest 대신
+  노트 frontmatter를 읽습니다 — 소문자로 줄어든 문자열로는 "같은 질문"을 정직하게 비교할 수 없기 때문입니다.
+  `notes rebuild`를 한 번 돌리면 2로 다시 쓴니다.
+- **원자적 교체** — 노트·manifest·목차 MD는 모두 임시 파일에 쓰고 `fsync` 후 `rename(2)`으로 제자리에 바꿉니다.
+  동시에 도는 `ask`·`notes search`·임베딩 인덱서·옵시디언은 언제나 "이전 바이트" 아니면 "새 바이트"를 보고,
+  쓰다 만 JSON·목차를 만나지 않습니다. 읽는 사람이 무시하도록 임시 파일 이름은 점(`.`)으로 시작하고, 실패하면 남기지 않습니다.
 - **재생성** `bin/ai-gw-notes rebuild` (또는 `ai-gw notes rebuild`) — `notes/`에서 목차·manifest를 언제든
   다시 만듭니다. 노트가 사라진 달의 MOC는 지우고, 우리 frontmatter가 없는 `.md`와 `failed/`는 건너뜁니다.
   판정줄은 `status=ok notes=N months=M removed=R`.
 - **검색** `ai-gw notes search "<질의>" [--tag t]... [--limit N]` — 단어를 모두 만족(AND)하는 노트만,
-  최신순. 본문 일치 줄을 먼저 보여주고, 본문에 없을 때만 frontmatter 줄을 인용합니다. 출력은
-  판정줄 하나로 끝나는 조용한 텍스트라 그대로 인용할 수 있습니다.
+  최신순. **질의도 대소문자를 구분합니다**(재사용과 같은 규칙: 공백만 무시). 본문 일치 줄을 먼저 보여주고,
+  본문에 없을 때만 frontmatter 줄을 인용합니다. 출력은 판정줄 하나로 끝나는 조용한 텍스트라 그대로
+  인용할 수 있습니다. `--tag`의 태그는 라벨이라 대소문자를 접어 비교합니다(`4-NEON` = `4-neon`).
 
 ```
 $ ai-gw notes search "재생 속도" --tag 4-neon
@@ -162,9 +169,13 @@ status=ok hits=1 scanned=2
 ## 먼저 노트에서, 없을 때만 Gemini (`--reuse`)
 
 콜드 스타트를 피하는 것이 목적입니다. `ask`는 락·소켓·브라우저를 건드리기 **전에** 볼트를 봅니다.
-프롬프트(공백·줄바꿈·대소문자 무시)와 `provider`·`model`·`reasoning`이 모두 같고, `status: ok`인 노트가
+프롬프트(**공백·줄바꿈만 무시, 대소문자는 구분**)와 `provider`·`model`·`reasoning`이 모두 같고, `status: ok`인 노트가
 유효기간 안에 있으면 **그 노트를 답으로 돌려주고 끝납니다**: `status=ok`, `reused=<노트 경로>`, `ms`는 조회
 시간만, 데몬 기동·Gemini 호출 **0회**.
+
+대소문자를 구분하는 이유: 코드 질문에서 `SELECT * FROM t`와 `select * from t`는 다른 질문이고, 다른 답을 받아야
+합니다. 공백은 레이아웃이라 무시합니다(`  A\n b` = `A b`). 모델 이름(`4 Neon`·`4-NEON`)과 태그는 질문이 아니라
+라벨이므로 그대로 접어서 비교합니다.
 
 - 기본 유효기간 **24시간** — `--max-age 90m` / `24h` / `7d`로 조정, `0`이면 재사용 안 함.
 - `--no-reuse`는 같은 질문이라도 브라우저에 다시 묻습니다(그 답은 새 노트로 남습니다).
@@ -236,6 +247,24 @@ node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.m
 동시성: 프로필당 1실행(락). 여러 워커가 필요하면 **프로필을 나누고** `--state-dir`를 각각 주세요
 (락 키가 state-dir 해시라 서로 막지 않습니다). 같은 프로필에 병렬로 붙이면 탭은 공유되지만
 모델/대화가 섞이므로 권장하지 않습니다.
+
+### 락 파일 규약 (상시 데몬 유지 스크립트와 맞물리는 부분)
+
+`pickle-ultra-browser`의 `examples/keepalive/daemon-keepalive.sh`는 하루 한 번 데몬을 재시작하는데,
+그 재시작이 **답변 생성 중인 실행을 끊지 않도록** `daemon-busy.mjs`로 두 가지를 먼저 확인합니다.
+그중 하나가 이 게이트웨이의 락 파일이므로, 형식이 바뀌면 양쪽이 같이 바뀌어야 합니다.
+
+| 항목 | 값 |
+|---|---|
+| 디렉터리 | `AI_GW_LOCK_DIR` (기본 `<ai-gw>/.run/locks`) — keepalive에는 `--ai-gw-lock-dir`로 같은 값을 넘긴다 |
+| 파일명 | `<sha256(state-dir) 앞 16자>.lock` — 프로필 하나에 하나 |
+| 내용 | `{pid, host, started_at, expires_at, state_dir, command}` JSON. `expires_at`은 ms epoch |
+| 살아 있는 실행의 뜻 | `pid` 프로세스가 살아 있고(`kill -0`), `host`가 같은 기계이고, `expires_at`이 지나지 않음 |
+| 만료 | `expires_at`(기본 15분)이 지나면 게이트웨이 자신이 회수한다. dying 실행의 락이 남아도 그 뒤 재시작은 막지 않는다 |
+| 빈 파일 | 락을 만든 호출이 같은 순간에 쓰므로, 3초(`MALFORMED_GRACE_MS`) 안의 빈 파일만 "쓰는 중"으로 본다 |
+
+즉 답변 하나를 만드는 동안에는 락 파일이 있고, 끝나면 지워집니다 — keepalive의 유예 판단이
+이 파일 하나에 걸립니다. keepalive 없이 단독으로 돌려도 동작은 같습니다(락은 원래 동시 실행을 막는 장치).
 
 ### 환경 변수
 

@@ -409,4 +409,27 @@ await runSuite('integration', async (t) => {
     const man = JSON.parse(readFileSync(join(oldVault, 'index', 'notes.manifest.json'), 'utf8'));
     t.eq(man.count, 2, 'stale: the vault now holds both answers');
   });
+
+  // 20c. case is meaning: the same words in another case are another question,
+  // so they go to the browser; only whitespace is layout (audit GW-02).
+  await withMock({}, async ({ dir, stateDir, lockDir }) => {
+    const vault = join(dir, 'vault');
+    mkdirSync(vault, { recursive: true });
+    const env = { AI_GW_OUT_DIR: vault };
+    const ask = (prompt) => runCli(['ask', '-p', prompt, '--timeout', '20'], { stateDir, lockDir, env });
+
+    const a = await ask('SELECT id FROM users WHERE id = 1');
+    const va = verdict(a.stdout);
+    t.eq(a.code, 0, 'case: first ask exit 0');
+    const relNote = relative(vault, String(va.out)).split(sep).join('/');
+
+    const ws = await ask('  SELECT id FROM users\n   WHERE id = 1  ');
+    t.eq(verdict(ws.stdout).reused, relNote, 'case: whitespace-only difference is the same question');
+
+    const lower = await ask('select id from users where id = 1');
+    const vl = verdict(lower.stdout);
+    t.eq(vl.reused, undefined, 'case: a lowercase question is asked of the browser');
+    t.ne(vl.out, va.out, 'case: and it is a new note, not the old answer');
+    t.eq(JSON.parse(readFileSync(join(vault, 'index', 'notes.manifest.json'), 'utf8')).count, 2, 'case: the vault holds both, the manifest says so');
+  });
 });
