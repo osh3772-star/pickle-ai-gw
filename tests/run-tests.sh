@@ -35,7 +35,7 @@ if [ -z "${NODE:-}" ]; then
   exit 17
 fi
 
-SUITES=(mode dom2md serialize extract lock contract args bridge integration notes compat consent)
+SUITES=(mode dom2md serialize extract lock contract args bridge integration notes compat consent reask)
 ONLY=""
 
 while [ $# -gt 0 ]; do
