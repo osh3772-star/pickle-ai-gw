@@ -42,6 +42,10 @@ cd /workspace/ai-gw
 ./bin/ai-gw ask -p "질문" --json          # 기계용 JSON 한 덩어리
 ./bin/ai-gw ask -p "질문" --stdout        # 답변 본문은 stdout, 판정줄은 stderr
 ./bin/ai-gw ask --provider chatgpt -p x   # F-UNSUPPORTED_YET (스켈레톤)
+
+# 셀 호출이 끝나면 자식 프로세스(데몬·Chrome)가 희수되는 샌드박스에서는 래퍼 하나로:
+./bin/ai-gw-live ask -p "질문" --json    # 데몬 warm → ask → stop 자동
+./bin/ai-gw-live --keep-daemon ask -p "…" # 같은 셀 호출 안에서 여러 번 돌 때
 ```
 
 주요 옵션: `--provider gemini|chatgpt|claude`, `--model 4-neon`, `--reasoning high|standard|low|auto`,

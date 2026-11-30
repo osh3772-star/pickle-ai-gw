@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# ai-gw-live — ai-gw를 '한 셸 호출 안에서' 끝까지 돌리는 래퍼.
+#
+# 이 샌드박스는 셸 호출이 끝나면 자식 프로세스(cdp-daemon·Chrome)를 모두 회수한다.
+# 게이트웨이는 설계상 데몬을 스스로 띄우지 않으므로, 호출마다 데몬을 warm으로
+# 준비해야 한다. 그 한 줄을 대신 해 준다.
+#
+#   ./bin/ai-gw-live ask -p "질문" --json
+#   ./bin/ai-gw-live doctor
+#   ./bin/ai-gw-live --keep-daemon ask -p "…"     (같은 셸 호출 안에서 여러 번 쓸 때)
+#
+# PICKLE_ULTRA_HOME 로 ultra 트리를 바꿀 수 있다(기본 /workspace/pickle-ultra).
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+ULTRA=${PICKLE_ULTRA_HOME:-/workspace/pickle-ultra}
+
+KEEP=0
+if [ "${1:-}" = "--keep-daemon" ]; then KEEP=1; shift; fi
+if [ ! -x "$ULTRA/bin/run.sh" ]; then
+  echo "ai-gw-live: ultra 트리를 찾을 수 없음: $ULTRA (PICKLE_ULTRA_HOME)" >&2
+  exit 13
+fi
+
+if ! "$ULTRA/bin/run.sh" warm >/dev/null 2>&1; then
+  echo "ai-gw-live: 데몬 기동 실패 — $ULTRA/bin/run.sh warm" >&2
+  exit 13
+fi
+
+RC=0
+"$HERE/bin/ai-gw" "$@" || RC=$?
+
+if [ "$KEEP" != 1 ]; then
+  "$ULTRA/bin/run.sh" stop >/dev/null 2>&1 || true
+fi
+exit $RC
