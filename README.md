@@ -11,6 +11,8 @@
 │   ├── contract.mjs       상태 코드 · 종료 코드 · 판정줄/JSON 출력
 │   ├── lock.mjs           프로필당 1회 실행 파일 락 (O_EXCL · PID 검증 · 고아 락 회수)
 │   ├── cdp-bridge.mjs     pickle-ultra cdp-daemon.sock 프로토콜 클라이언트
+│   ├── compat.mjs         데몬 사양 계약 검사 (daemon-contract.json ↔ 실제 데몬)
+│   ├── daemon-contract.json  게이트웨이가 데몬에 요구하는 메서드/프로토콜 데이터
 │   ├── gemini-mode.mjs    모드 버튼 라벨 파싱/비교 (순수 함수)
 │   ├── dom2md.mjs         응답 DOM → 트리(페이지) → Markdown(노드)
 │   └── cli.mjs            ask / providers / doctor
@@ -58,6 +60,7 @@ cd /workspace/ai-gw
 | `F-MODEL` | 요청한 모델·사고수준을 확정 못 함 | 모드 수동 확인 또는 셀렉터 갱신 | 11 |
 | `F-TIMEOUT` | 시간 안에 완료 못 됨 | `--timeout` 상향 / 부분답변 확인 | 12 |
 | `F-NET` | 데몬 없음·연결 끊김·Chrome 없음 | 데몬 기동 | 13 |
+| `F-INCOMPAT` | 데몬은 up이나 사양이 계약(`lib/daemon-contract.json`)과 다름 | `detail.missing`의 호출을 양쪽 중 한쪽에서 맞춤 | 18 |
 | `F-JS` | 페이지 스크립트/어댑터 실패 | detail 확인 | 14 |
 | `F-EMPTY` | 응답은 있으나 본문이 빔 | 재시도 | 15 |
 | `F-UNSUPPORTED_YET` | 스켈레톤 어댑터 | 2호 구현 | 16 |
@@ -68,9 +71,20 @@ cd /workspace/ai-gw
 ```
 status=ok provider=gemini model=4-neon reasoning=high ms=8456 mode="4 Neon · 높음" attempts=1 turns=1 chars=5321 out=/workspace/ai-gw/out/20261129-180012-gemini.md
 status=F-MODEL provider=gemini model=4-neon reasoning=high ms=5210 reason=mode_not_applied
+status=F-INCOMPAT reason=daemon_contract_mismatch missing=space.acquirePage fix="missing space.acquirePage — daemon offers space={constructor,finish,newPage,page} page=unverified; update pickle-ultra …"
 ```
 
 `--json`은 같은 정보를 `{ok,status,provider,model,reasoning,ms,reason,out,chars,turns,warnings,detail}`로 냅니다.
+
+### 데몬 사양 계약 (`F-INCOMPAT`)
+
+`lib/daemon-contract.json`에는 게이트웨이가 데몬에 **실제로 쓰는 것만** 데이터로 들어 있습니다 — 프로토콜 id,
+최소 Ultra 트리 날짜, 필요한 전역/`space`/`page` 메서드 이름. 데몬이 up이면 `doctor`와 `ask` 앞단이 이 계약을
+확인합니다. 데몬이 `status`에 자기 `protocol`/`version`/`methods`를 광고하면 그 목록을 진실로 쓰고, 아니면
+데몬 안에서 읽기 전용으로 물어봅니다(`typeof taskSpace`, space/page의 함수 이름). 페이지를 새로 열지 않으므로
+Chrome을 띄우지 않고, 페이지가 없으면 `page` 표면만 `unverified`로 남겨 막지 않습니다. 버전을 안 알려주는
+데몬도 메서드 유무만으로 판정합니다. 어긋나면 `F-INCOMPAT`(exit 18)로 끝나고 `missing=`·`fix=`에 무엇을
+맞춰야 하는지 남습니다. 데몬이 없으면 지금처럼 `F-NET/daemon_down`입니다.
 
 ## 실행 순서 (왜 이 순서인가)
 
@@ -150,7 +164,7 @@ node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.m
 ```bash
 bash tests/run-tests.sh            # 전체 (Chrome·네트워크·pickle-ultra 수정 없음)
 bash tests/run-tests.sh --list     # 스위트 목록
-bash tests/run-tests.sh --only gemini... (mode, dom2md, serialize, lock, contract, args, bridge, integration)
+bash tests/run-tests.sh --only gemini... (mode, dom2md, serialize, lock, contract, args, bridge, integration, compat)
 ```
 
 구성:
@@ -167,6 +181,8 @@ bash tests/run-tests.sh --only gemini... (mode, dom2md, serialize, lock, contrac
 - `integration` — 실제 CLI 프로세스로 19개 시나리오: 정상/모드 재설정/모드 고착/모드 버튼 없음/
   로그인 필요/세션 없음/응답 타임아웃+부분파일/전송 안 됨/긴 프롬프트/`--json`/`--stdout`/
   `--keep-alive`/스켈레톤/데몬 없음/락 경합/인자 오류/providers/doctor
+- `compat` — 데몬 사양 계약: 정상/`space.acquirePage` 누락/프로토콜·버전 불일치/status가 광고한 메서드 목록/
+  페이지 표면 미확인/데몬 없음이 `F-INCOMPAT`이 아니라 `F-NET`인지
 
 ## 새 프로바이더 추가 (ChatGPT · Claude)
 
@@ -206,7 +222,7 @@ cat /workspace/handoffs/🔨-pickle-ultra-무한-빌드-루프-11차/meta.json |
 ls -l "$AI_GW_STATE_DIR/cdp-daemon.sock" || \
   PICKLE_ULTRA_STATE_DIR="$AI_GW_STATE_DIR" node /workspace/pickle-ultra/bin/cdp-client.mjs --status
 
-# 2) 사전 점검 — 데몬 up, chrome up, 어댑터 implemented
+# 2) 사전 점검 — 데몬 up, chrome up, daemon-contract ok, 어댑터 implemented
 ./bin/ai-gw doctor
 
 # 3) 모드 고정 + 왕복 1회 (답변은 out/ 에 .md로 저장)
@@ -260,3 +276,9 @@ PICKLE_ULTRA_PROFILE=/workspace/pickle-ultra/.state/profile \
 - **pickle-ultra 트리는 읽기 전용 참조**입니다(소켓 규약 확인용). 산출물·락·로그를 그 안에 쓰지 않습니다.
 - 자식 프로세스로 Chrome을 띄우지 않습니다(격리 규칙 + 스레드 한도).
 - 실행 중 만든 파일은 `out/*.md`(0600), 락(0600), `.partial.md`(0600)뿐입니다.
+
+## Ultra 쪽 후속
+
+- `pickle-ultra`의 `cdp-daemon`이 `status` 응답에 자기 `protocol`·`version`과 지원 메서드 목록
+  (`methods: {globals, space, page}`)을 실어 주면 이 계약 검사가 추측 없이 status만으로 판정합니다.
+  (지금은 데몬 안에서 읽기 전용 프로브로 확인합니다. Ultra 저장소는 이 작업에서 건드리지 않았습니다.)

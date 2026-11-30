@@ -87,7 +87,7 @@ echo "== doctor"
 "$ROOT/bin/ai-gw" doctor --state-dir "$STATE_DIR"
 DOC=$?
 if [ "$DOC" -ne 0 ]; then
-  echo "!! doctor 실패 (exit=$DOC). 위 check 줄에서 daemon/chrome/상태 디렉터리를 확인하세요."
+  echo "!! doctor 실패 (exit=$DOC). 위 check 줄에서 daemon/chrome/daemon-contract/상태 디렉터리를 확인하세요."
   exit "$DOC"
 fi
 
