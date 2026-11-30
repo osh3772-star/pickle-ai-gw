@@ -108,9 +108,15 @@ export const GEMINI_CFG = {
     'mat-option',
   ],
   newChat: [
+    // 2026-12 UI: two anchors carry the label — the sidebar's sparkle button
+    // (a.side-nav-sparkle-button) and the "새 채팅" list item. The class anchors go
+    // first because the list item can be off-screen in a collapsed sidebar.
+    'a.side-nav-sparkle-button[aria-label*="새 채팅"]',
+    'a.mat-mdc-list-item[aria-label*="새 채팅"]',
     'button[aria-label*="새 채팅"]',
     'a[aria-label*="새 채팅"]',
     'button[aria-label*="New chat" i]',
+    'a[aria-label*="New chat" i]',
   ],
   response: [
     'model-response message-content .markdown',
@@ -742,9 +748,25 @@ if (!__row) {
         state = await this.readModeState('mode_read_after_consent', wanted);
       }
     }
+    // The pill can be missing while the composer is already painted: measured
+    // 2026-12-01 right after --new-chat the `.trailing-actions-wrapper` was in
+    // the DOM and the model-picker subtree was not rendered for 20 s, which is
+    // the F-MODEL/mode_button_missing the 23rd exploration hit on the new UI.
+    // Asking for the app URL again re-renders the picker; that is worth one try
+    // before failing a run on a screen that was still coming up.
+    let pillRetry = 0;
+    if (!state.facts.mode && state.facts.editor && !authLike(state.facts)) {
+      pillRetry = 1;
+      log.push({ step: 'mode_button_retry', reason: 'pill_late', url: state.facts.url });
+      this.ctx.log({ level: 'warn', msg: 'mode_pill_late', body: String(state.facts.bodyText || '').slice(0, 80) });
+      try { await this.goto(GeminiAdapter.appUrl); } catch (e) {}
+      await sleep(Math.min(1500, Math.max(0, this.appSettleMs)));
+      state = await this.readModeState('mode_read_after_reload', wanted);
+    }
     if (!state.facts.mode) {
       if (authLike(state.facts)) fail(STATUS.AUTH, 'login_required', { url: state.facts.url });
       fail(STATUS.MODEL, 'mode_button_missing', {
+        pill_retry: pillRetry,
         url: state.facts.url,
         editor: !!state.facts.editor,
         visibility: state.facts.visibility,
@@ -944,32 +966,54 @@ if (__r.ok) {
 
     // Watch for the app accepting the prompt before waiting for the answer:
     // a prompt that never left the editor must not be reported as a timeout.
-    const deadline = Date.now() + Math.min(this.sendWaitMs, Math.max(2000, this.ctx.deadline - Date.now()));
+    //
+    // A press that does not take is retried once with Enter (the composer's own
+    // send gesture) before the run fails. Measured 2026-12-01: the send button now
+    // paints as an icon button (aria-label "메시지 보내기") and a click on it
+    // sometimes lands while the composer is still settling — the prompt stays in
+    // the editor and the run ended `F-JS/send_not_observed` with nothing sent.
+    // The retry is only taken while the editor still holds the text and no turn
+    // arrived, so a prompt that DID leave is never sent twice.
     let observe = null;
+    let via = sent.via;
+    let retried = false;
     while (true) {
-      observe = await this.probe('send_observe');
-      if (authLike(observe) && !observe.editor) {
-        fail(STATUS.AUTH, 'session_lost_during_send', { url: observe.url });
+      const deadline = Date.now() + Math.min(this.sendWaitMs, Math.max(2000, this.ctx.deadline - Date.now()));
+      let stuck = false;
+      while (true) {
+        observe = await this.probe('send_observe');
+        if (authLike(observe) && !observe.editor) {
+          fail(STATUS.AUTH, 'session_lost_during_send', { url: observe.url });
+        }
+        const turnsNow = Number(observe.turns || 0);
+        const editorEmpty = !observe.editor || !String(observe.editor.text || '').trim();
+        if (observe.stop || turnsNow > turnsBefore || editorEmpty) break;
+        if (Date.now() >= deadline) { stuck = true; break; }
+        await sleep(Math.min(400, this.pollMs));
       }
-      const turnsNow = Number(observe.turns || 0);
-      const editorEmpty = !observe.editor || !String(observe.editor.text || '').trim();
-      if (observe.stop || turnsNow > turnsBefore || editorEmpty) break;
-      if (Date.now() >= deadline) {
+      if (!stuck) break;
+      const held = String((observe.editor && observe.editor.text) || '');
+      if (retried || !held.trim()) {
         fail(STATUS.JS, 'send_not_observed', {
-          via: sent.via,
+          via,
           turns_before: turnsBefore,
-          turns_now: turnsNow,
-          editor_len: observe.editor ? String(observe.editor.text || '').length : null,
+          turns_now: Number(observe.turns || 0),
+          editor_len: observe.editor ? held.length : null,
+          retried: retried ? 1 : 0,
           url: observe.url,
         });
       }
-      await sleep(Math.min(400, this.pollMs));
+      this.ctx.log({ level: 'warn', msg: 'send_retry', via, editor_len: held.length });
+      retried = true;
+      const again = await this.press('Enter');
+      via = again && again.ok ? 'enter_retry' : via;
     }
 
     return {
       chars: normPromptText(text).length,
       chunks: chunks.length,
-      via: sent.via,
+      via,
+      retried: retried ? 1 : 0,
       insert: cmp.exact ? 'exact' : (cmp.via === 'lines' ? 'lines' : 'verified'),
       turns_before: turnsBefore,
       len_before: lenBefore,
