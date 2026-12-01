@@ -21,6 +21,10 @@
 //   streamMs: number       how long an answer "streams"
 //   stopForever: true      generation never ends (→ F-TIMEOUT)
 //   sendNoop: true         the send button does nothing (→ send_not_observed)
+//   dropSend: true         every send empties the composer with no turn and no
+//                          stop button — the "prompt dropped" shape (→ F-TIMEOUT
+//                          response_timeout with drops=1)
+//   dropFirstSend: true    only the first send is dropped, the next one lands
 //   answer: tree spec      what the assistant answer contains
 //   hideSpaceMethods: [..] the daemon does not offer these space calls (contract drift)
 //   statusProtocol / statusVersion / statusMethods: what `status` advertises
@@ -119,6 +123,7 @@ function newPageState() {
     turns: 0,
     prompt: '',
     generatingUntil: 0,
+    sends: 0,
   };
   if (sc.auth === 'login') {
     p.url = 'https://accounts.google.com/signin/v2/identifier?continue=https%3A%2F%2Fgemini.google.com%2Fapp';
@@ -134,6 +139,19 @@ function newPageState() {
 function sendPrompt(state) {
   if (sc.sendNoop) return;
   if (!String(state.editor || '').trim()) return;
+  state.sends = Number(state.sends || 0) + 1;
+  // What the real app does when a send is dropped (measured 2026-12-01): the
+  // composer empties and the prompt is gone — no turn, no response, and the stop
+  // button never appears. `dropFirstSend` drops only the first click so a test
+  // can prove the gateway re-sent and the second one landed.
+  if (sc.dropSend || (sc.dropFirstSend && state.sends === 1)) {
+    try { writeFileSync(join(stateDir, '.mock-last-prompt'), state.editor); } catch {}
+    state.prompt = state.editor;
+    state.editor = '';
+    state.selectionAll = false;
+    try { writeFileSync(join(stateDir, '.mock-sends'), String(state.sends)); } catch {}
+    return;
+  }
   state.turns += 1;
   state.prompt = state.editor;
   state.editor = '';
@@ -142,6 +160,7 @@ function sendPrompt(state) {
   // What the page actually received — lets a test prove that a long prompt
   // arrived intact through chunked insertion, not just that a send happened.
   try { writeFileSync(join(stateDir, '.mock-last-prompt'), state.prompt); } catch {}
+  try { writeFileSync(join(stateDir, '.mock-sends'), String(state.sends)); } catch {}
 }
 
 function onClick(node, state) {

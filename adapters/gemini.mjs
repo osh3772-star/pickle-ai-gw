@@ -166,10 +166,29 @@ function normAnswerText(s) {
     .toLowerCase();
 }
 
+// The app's own failure card. Measured 2026-12-01: when a send is dropped the
+// composer empties, the app paints its stop button and then writes this card
+// where the answer would be — so it can land inside `model-response` and be
+// returned as a normal answer (status ok). Kept to a short body so a real answer
+// that happens to discuss an error ("오류가 발생했습니다"를 설명하는 글) is not
+// mistaken for the card.
+export const APP_ERROR_TEXTS = [
+  '오류가 발생했습니다',
+  '문제가 발생했습니다',
+  '오류가 발생했어요',
+  'Something went wrong',
+  'An error occurred',
+];
+// The card, with or without its retry label underneath ("다시 시도"), so the
+// test is "starts with the phrase AND the whole body is short".
+const APP_ERROR_RE = /^(?:오류가 발생했습니다|문제가 발생했습니다|오류가 발생했어요|Something went wrong|An error occurred)/i;
+
 // '' when the body is plausible, else the reason status the caller fails with.
 export function answerSanity(markdown, prompt) {
   const body = normAnswerText(markdown);
   if (!body) return 'empty_response';
+  // A short body that is only the app's error card is not an answer.
+  if (String(markdown || '').trim().length <= 160 && APP_ERROR_RE.test(String(markdown || '').trim())) return 'app_error_text';
   if (prompt && body === normAnswerText(prompt)) return 'prompt_echo';
   for (let i = 0; i < UI_LABELS.length; i++) {
     if (body === normAnswerText(UI_LABELS[i])) return 'ui_text_not_answer';
@@ -210,8 +229,15 @@ function staleClick(e) {
 export function chunkText(text, size = 1800) {
   const s = String(text ?? '');
   if (!s.length) return [];
+  // Split by CODE POINT, not by UTF-16 unit: `slice` at a fixed index cuts an
+  // emoji or any astral character in half and hands Input.insertText a lone
+  // surrogate, which the DOM turns into U+FFFD (measured 2026-12-01:
+  // "a".repeat(1799) + "😀" produced a chunk ending in \ud83d and the next
+  // starting with \ude00). The joined round-trip still compares equal here, so
+  // the damage was invisible to comparePrompt.
+  const cps = Array.from(s);
   const out = [];
-  for (let i = 0; i < s.length; i += size) out.push(s.slice(i, i + size));
+  for (let i = 0; i < cps.length; i += size) out.push(cps.slice(i, i + size).join(''));
   return out;
 }
 
@@ -935,6 +961,21 @@ if (__r.ok) {
     const typed = await this.typeChunks(chunks);
     if (!typed.ok) fail(STATUS.JS, 'prompt_insert_failed', { reason: typed.reason || '', typed: typed.typed || 0 });
 
+    // Let the composer commit the last chunk before the click (2026-12-01 live).
+    // The chunks go in back-to-back, and a send clicked in the same tick as the
+    // final Input.insertText can clear the composer while the app never issues
+    // its generation request: no turn, no response, the stop button on forever —
+    // the shape users describe as "질문을 인식하지 못한다". Two probes that read
+    // the same committed length 250ms apart mean Quill is done with the insert.
+    let settleLen = -1;
+    for (let i = 0; i < 8; i++) {
+      const st = await this.probe('submit_settle');
+      const len = normPromptText(st.editor ? st.editor.text : '').length;
+      if (len === settleLen && len > 0) break;
+      settleLen = len;
+      await sleep(250);
+    }
+
     let check = await this.probe('submit_typed');
     let cmp = comparePrompt(text, check.editor ? check.editor.text : '');
 
@@ -1046,6 +1087,12 @@ const __lenBefore = ${Number(lenBefore) || 0};
 let __lastLen = -1, __stableSince = 0, __samples = 0, __stopSeen = false, __grew = false;
 let __facts = null;
 let __done = '';
+const __started = Date.now();
+// Nothing at all for this long (no new turn, no response, no stop button) is a
+// dropped send, not a slow answer (measured 2026-12-01: a 32,000자 prompt left the
+// page completely unchanged for 185s). Failing here lets the caller re-send in
+// 20s instead of burning the whole completion budget.
+const __dropMs = ${Math.max(8000, Math.min(20000, Math.floor(budget / 3)))};
 while (true) {
   __facts = await __page.evaluate(__pageProbe, __cfg);
   const __len = String(__facts.lastText || '').length;
@@ -1059,6 +1106,7 @@ while (true) {
     __done = 'quiet';
     break;
   }
+  if (!__grew && !__stopSeen && (Date.now() - __started) >= __dropMs) { __done = 'dropped'; break; }
   __lastLen = __len;
   if (Date.now() >= __deadline) { __done = 'timeout'; break; }
   const __left = __deadline - Date.now();
@@ -1070,6 +1118,22 @@ __aiGwEmit({ ok: true, done: __done, facts: __facts, samples: __samples, chars: 
     const facts = r.facts || {};
     if (authLike(facts) && !facts.editor) {
       fail(STATUS.AUTH, 'session_lost_during_response', { url: facts.url });
+    }
+    if (r.done === 'dropped') {
+      // Same status as a timeout so lib/reask.mjs can take it, but the facts say
+      // "nothing ever started" rather than "still thinking".
+      fail(STATUS.TIMEOUT, 'response_timeout', {
+        dropped: 1,
+        waited_ms: Date.now() - started,
+        chars: 0,
+        turns: Number(r.turns || 0),
+        responses: Number(facts.responses || 0),
+        stop_visible: !!facts.stop,
+        stop_seen: false,
+        samples: Number(r.samples || 0),
+        url: facts.url,
+        hint: 'no turn, no response and no stop button appeared — the app never started generating',
+      });
     }
     if (r.done === 'quiet') {
       return {

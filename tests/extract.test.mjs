@@ -16,7 +16,7 @@ import {
   DEFAULT_SKIP_TAGS,
 } from '../lib/dom2md.mjs';
 import { GEMINI_CFG } from '../adapters/gemini.mjs';
-import { answerSanity, UI_LABELS } from '../adapters/gemini.mjs';
+import { answerSanity, UI_LABELS, chunkText } from '../adapters/gemini.mjs';
 
 const T = (v) => ({ t: '#text', v });
 
@@ -86,4 +86,43 @@ await runSuite('extract', async (t) => {
   for (const label of UI_LABELS) {
     t.eq(answerSanity(label, 'prompt'), 'ui_text_not_answer', `sanity: label ${label} rejected`);
   }
+
+  // 4b) 앱의 오류 카드는 답이 아니다 (P1, 2026-12-01). 발신이 버려지면 앱이 답변 자리에
+  //     "오류가 발생했습니다" 카드를 그리는데, 그것이 model-response 안에 들어오면
+  //     status=ok로 노트에 저장됐다. 짧은 본문 + 그 문구로 시작할 때만 실패로 읽는다.
+  t.eq(answerSanity('오류가 발생했습니다', '질문'), 'app_error_text', 'sanity: app error card rejected');
+  t.eq(answerSanity('오류가 발생했습니다. 다시 시도해 주세요.', '질문'), 'app_error_text', 'sanity: error card with retry label rejected');
+  t.eq(answerSanity('문제가 발생했습니다. 잠시 후 다시 시도하세요.', '질문'), 'app_error_text', 'sanity: 문제가 발생했습니다 card rejected');
+  t.eq(answerSanity('Something went wrong. Try again.', '질문'), 'app_error_text', 'sanity: English error card rejected');
+  t.eq(answerSanity('An error occurred while generating a response.', '질문'), 'app_error_text', 'sanity: English error card (long tail) rejected');
+  // A real answer that merely talks about the phrase is not the card: it is long,
+  // or the phrase is not at the start.
+  t.eq(answerSanity('오류가 발생했습니다 같은 문구가 뜰 때는 보통 전송이 버려진 경우입니다. 이때는 다시 보내면 됩니다. '.repeat(3), '질문'), '', 'sanity: long answer about the error phrase passes');
+  t.eq(answerSanity('Gemini에서 "오류가 발생했습니다"가 뜨면 새로고침 후 다시 보내세요.', '질문'), '', 'sanity: error phrase mid-sentence passes');
+
+  // 4c) chunkText 는 UTF-16 코드유닛이 아니라 코드포인트로 자른다 (P5, 2026-12-01):
+  //     1,800자 경계에 이모지가 걸리면 서로게이트 쌍이 갈라져 DOM에서 U+FFFD가 됐다.
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  // The measured case: 1,799 'a' + 😀. As UTF-16 units that is 1,801, so the old
+  // fixed-index slice cut the pair (chunk 1 ended in \ud83d, chunk 2 began with
+  // \ude00). As code points it is exactly 1,800 and fits in one chunk.
+  const emojiAtBoundary = 'a'.repeat(1799) + '😀';
+  const ce = chunkText(emojiAtBoundary, 1800);
+  t.eq(ce.length, 1, 'chunk: 1799a+emoji is 1800 code points = one chunk');
+  t.eq(ce[0], emojiAtBoundary, 'chunk: the emoji survives whole');
+  t.ok(!ce.some((c) => lone.test(c)), 'chunk: no lone surrogate in any chunk');
+  // Forced across the boundary: 1,800 'a' + 😀 → the emoji opens the next chunk.
+  const cf = chunkText('a'.repeat(1800) + '😀', 1800);
+  t.eq(cf.length, 2, 'chunk: forced boundary makes two chunks');
+  t.eq(cf[0].length, 1800, 'chunk: first chunk is a full 1800 code points');
+  t.eq(cf[1], '😀', 'chunk: the emoji opens the next chunk');
+  t.eq(cf.join(''), 'a'.repeat(1800) + '😀', 'chunk: forced round-trip is exact');
+  t.ok(!cf.some((c) => lone.test(c)), 'chunk: forced split has no lone surrogate');
+  const mixed = '가'.repeat(3600) + '😀🇰🇷' + '나'.repeat(1798);
+  const cm = chunkText(mixed, 1800);
+  t.eq(cm.join(''), mixed, 'chunk: mixed text round-trip is exact');
+  t.ok(!cm.some((c) => lone.test(c)), 'chunk: mixed text has no lone surrogate');
+  t.ok(cm.every((c) => Array.from(c).length <= 1800), 'chunk: every chunk is at most 1800 code points');
+  t.eq(chunkText('', 1800), [], 'chunk: empty text is no chunks');
+  t.eq(chunkText('짧은 질문', 1800), ['짧은 질문'], 'chunk: short text is one chunk');
 });

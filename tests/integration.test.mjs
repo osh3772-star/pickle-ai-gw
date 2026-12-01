@@ -186,6 +186,44 @@ await runSuite('integration', async (t) => {
     t.eq(v.reason, 'send_not_observed', 'not-sent: reason');
   });
 
+  // 9b. the app threw the prompt away — composer empty, no turn, no response, no
+  // stop button (2026-12-01 live: 16,000자, stop painted locally, ZERO generation
+  // requests, 120s). A visible stop button alone no longer blocks the retry, so
+  // the gateway re-sends once and the second send is the answer.
+  await withMock({ dropFirstSend: true }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(
+      ['ask', '-p', '버려진 전송 재시도', '-o', out, '--timeout', '60'],
+      { stateDir, lockDir, env: { AI_GW_COMPLETION_MS: '24000' } },
+    );
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'dropped: exit 0 after the re-send');
+    t.eq(v.status, 'ok', 'dropped: status ok');
+    t.eq(v.reask, '1', 'dropped: the verdict says a second send happened');
+    t.contains(r.stderr, '응답이 시작되지 않았다', 'dropped: the re-send note is on stderr');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '2', 'dropped: exactly two sends');
+    t.eq(readIf(join(stateDir, '.mock-last-prompt')), '버려진 전송 재시도', 'dropped: the second send carried the prompt');
+    t.eq(readIf(out), EXPECTED_MD, 'dropped: the answer is extracted and written');
+  });
+
+  // 9c. it stays dropped → one retry, then F-TIMEOUT with `dropped:1` in the JSON.
+  // The retry must not become a loop: exactly two sends on the user's account.
+  await withMock({ dropSend: true }, async ({ dir, stateDir, lockDir }) => {
+    const r = await runCli(
+      ['ask', '-p', '계속 버려지는 질문', '--json', '--timeout', '60'],
+      { stateDir, lockDir, env: { AI_GW_COMPLETION_MS: '24000' } },
+    );
+    let j = null;
+    try { j = JSON.parse(r.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(r.code, 12, 'dropped-twice: exit 12');
+    t.eq(j && j.status, 'F-TIMEOUT', 'dropped-twice: F-TIMEOUT');
+    t.eq(j && j.reason, 'response_timeout', 'dropped-twice: reason is the timeout vocabulary');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '2', 'dropped-twice: one re-send, not a loop');
+    t.eq(j && j.detail && j.detail.dropped, 1, 'dropped-twice: the JSON says the send was dropped');
+    t.eq(j && j.detail && j.detail.turns, 0, 'dropped-twice: no turn was ever created');
+    t.eq(j && j.detail && j.detail.stop_seen, false, 'dropped-twice: no stop button seen either');
+  });
+
   // 10. a long prompt (many chunks, newlines) arrives exactly.
   await withMock({}, async ({ dir, stateDir, lockDir }) => {
     const prompt = Array.from({ length: 30 }, (_, i) => `줄 ${i + 1}: 마크다운 **굵게** 와 \`code\` — ${'가나다라'.repeat(6)}`).join('\n');

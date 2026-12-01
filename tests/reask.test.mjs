@@ -32,7 +32,11 @@ eq('turns-no', shouldReask(timeout({ ...dropped, turns: 1 }), { deadline: 0 }).r
 eq('turns-why', shouldReask(timeout({ ...dropped, turns: 1 }), { deadline: 0 }).why, 'turns');
 eq('responses-no', shouldReask(timeout({ ...dropped, responses: 2 }), { deadline: 0 }).reask, false, 'a response element exists');
 eq('chars-no', shouldReask(timeout({ ...dropped, chars: 40 }), { deadline: 0 }).reask, false, 'text arrived');
-eq('stop-no', shouldReask(timeout({ ...dropped, stop_seen: true }), { deadline: 0 }).reask, false, 'the app was generating');
+// 2026-12-01: a visible stop button with no turn is the DROPPED case, not a slow
+// answer (live: stop from 1s, zero generation POSTs, 120s). It stays a no only
+// when a turn already exists.
+eq('stop-no-turn', shouldReask(timeout({ ...dropped, stop_seen: true }), { deadline: 0 }).reask, true, 'a stop button alone is not a turn');
+eq('stop-with-turn', shouldReask(timeout({ ...dropped, turns: 1, stop_seen: true }), { deadline: 0 }).why, 'turns', 'a turn is the real reason not to re-send');
 
 // Only this one failure shape earns it.
 eq('status-no', shouldReask({ status: STATUS.NET, reason: REASK_REASON, detail: dropped }, { deadline: 0 }).reask, false, 'F-NET is not a dropped prompt');
