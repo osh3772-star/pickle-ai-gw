@@ -177,12 +177,22 @@ export const APP_ERROR_TEXTS = [
   '오류가 발생했습니다',
   '문제가 발생했습니다',
   '오류가 발생했어요',
+  '오류가 발생한 것 같습니다',
+  '문제가 발생한 것 같습니다',
   'Something went wrong',
   'An error occurred',
 ];
 // The card, with or without its retry label underneath ("다시 시도"), so the
 // test is "starts with the phrase AND the whole body is short".
-const APP_ERROR_RE = /^(?:오류가 발생했습니다|문제가 발생했습니다|오류가 발생했어요|Something went wrong|An error occurred)/i;
+//
+// 19차 실측(2026-12-02): Gemini는 이 카드를 두 모양으로도 그립니다 —
+//   "죄송합니다. 문제가 발생했습니다. 요청을 다시 시도해 주세요."
+//   "오류가 발생한 것 같습니다. 다른 작업을 도와드릴까요?"
+// 앞의 사과 문장 때문에 `^` 앵커가 빗나가고, 뒤의 "…것 같습니다"는 어미가 달라
+// 빗나갔습니다. 둘 다 status=ok · chars=31~35로 **노트에 답처럼 저장됐습니다**.
+// 그래서 (a) 사과 문장 하나를 선택적으로 허용하고, (b) "…것 같습니다" 어미를 넣습니다.
+// 길이 상한(≤160)은 그대로 둡니다 — 오류 문구를 설명하는 진짜 답은 깁니다.
+const APP_ERROR_RE = /^(?:(?:죄송합니다|죄송해요|미안합니다|죄송하지만|Sorry)[.!,。\s]*)?(?:오류가 발생했|문제가 발생했|오류가 발생한|문제가 발생한|Something went wrong|An error occurred)/i;
 
 // '' when the body is plausible, else the reason status the caller fails with.
 export function answerSanity(markdown, prompt) {

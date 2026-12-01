@@ -95,6 +95,13 @@ await runSuite('extract', async (t) => {
   t.eq(answerSanity('문제가 발생했습니다. 잠시 후 다시 시도하세요.', '질문'), 'app_error_text', 'sanity: 문제가 발생했습니다 card rejected');
   t.eq(answerSanity('Something went wrong. Try again.', '질문'), 'app_error_text', 'sanity: English error card rejected');
   t.eq(answerSanity('An error occurred while generating a response.', '질문'), 'app_error_text', 'sanity: English error card (long tail) rejected');
+  // 19차 실측(2026-12-02) — 앱이 실제로 그린 두 모양. 둘 다 status=ok로 저장됐다.
+  t.eq(answerSanity('죄송합니다. 문제가 발생했습니다. 요청을 다시 시도해 주세요.', '질문'), 'app_error_text',
+    'sanity: apology-prefixed card rejected (live 2026-12-02)');
+  t.eq(answerSanity('오류가 발생한 것 같습니다. 다른 작업을 도와드릴까요?', '질문'), 'app_error_text',
+    'sanity: "…것 같습니다" soft card rejected (live 2026-12-02)');
+  t.eq(answerSanity('죄송합니다만 그 질문에는 제가 답할 수 없습니다.', '질문'), '',
+    'sanity: an apology with no error phrase is still an answer');
   // A real answer that merely talks about the phrase is not the card: it is long,
   // or the phrase is not at the start.
   t.eq(answerSanity('오류가 발생했습니다 같은 문구가 뜰 때는 보통 전송이 버려진 경우입니다. 이때는 다시 보내면 됩니다. '.repeat(3), '질문'), '', 'sanity: long answer about the error phrase passes');
