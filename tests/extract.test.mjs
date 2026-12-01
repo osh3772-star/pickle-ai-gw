@@ -100,6 +100,10 @@ await runSuite('extract', async (t) => {
     'sanity: apology-prefixed card rejected (live 2026-12-02)');
   t.eq(answerSanity('오류가 발생한 것 같습니다. 다른 작업을 도와드릴까요?', '질문'), 'app_error_text',
     'sanity: "…것 같습니다" soft card rejected (live 2026-12-02)');
+  // 20차 실측(2026-12-02 07:40) — 세 번째 모양. '오류/문제'로 시작하지 않아
+  // status=ok · chars=39로 노트에 답처럼 저장됐다.
+  t.eq(answerSanity('요청을 처리하는 데 어려움이 있습니다. 대신 다른 것을 도와드릴까요?', '질문'), 'app_error_text',
+    'sanity: "요청을 처리하는 데 어려움이" card rejected (live 2026-12-02)');
   t.eq(answerSanity('죄송합니다만 그 질문에는 제가 답할 수 없습니다.', '질문'), '',
     'sanity: an apology with no error phrase is still an answer');
   // A real answer that merely talks about the phrase is not the card: it is long,

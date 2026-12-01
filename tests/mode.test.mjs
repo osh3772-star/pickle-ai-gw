@@ -119,4 +119,25 @@ await runSuite('mode', async (t) => {
   t.eq(formatMode(parseModeLabel('4 Neon\n높음')), '4 Neon · 높음', 'format: verdict mode string');
   t.eq(formatMode(parseModeLabel('2.5 Pro\n자동')), '2.5 Pro · 자동', 'format: another model');
   t.eq(formatMode(parseModeLabel('아무 말')), '', 'format: unparseable is empty');
+
+  // --- the answer-wait cap follows the caller's --timeout (20차, 2026-12-02)
+  // Live: `--timeout 300` still stopped at 112 s because the adapter kept its
+  // 120 s default. The CLI now passes `ctx.completionCapMs` = max(120 s, budget − 60 s).
+  const { GeminiAdapter } = await import('../adapters/gemini.mjs');
+  const capOf = (ctx, env) => {
+    const saved = process.env.AI_GW_COMPLETION_MS;
+    if (env === undefined) delete process.env.AI_GW_COMPLETION_MS;
+    else process.env.AI_GW_COMPLETION_MS = String(env);
+    try {
+      const a = new GeminiAdapter({ ...ctx, deadline: Date.now() + 1000, log: () => {} });
+      return a.completionCapMs;
+    } finally {
+      if (saved === undefined) delete process.env.AI_GW_COMPLETION_MS;
+      else process.env.AI_GW_COMPLETION_MS = saved;
+    }
+  };
+  t.eq(capOf({ completionCapMs: 240000 }), 240000, 'cap: a raised --timeout reaches the answer wait');
+  t.eq(capOf({ completionCapMs: 120000 }), 120000, 'cap: the default stays 120 s');
+  t.eq(capOf({ completionCapMs: 240000 }, 24000), 24000, 'cap: AI_GW_COMPLETION_MS still wins (tests pin it)');
+  t.eq(capOf({}), 120000, 'cap: no ctx value and no env is the historical 120 s');
 });

@@ -179,8 +179,12 @@ export const APP_ERROR_TEXTS = [
   '오류가 발생했어요',
   '오류가 발생한 것 같습니다',
   '문제가 발생한 것 같습니다',
+  // 20차 실측(2026-12-02 07:40): 세 번째 모양. "성공"으로 읽혔다 —
+  // chars=39로 노트에 저장됐고 노트 본문이 이 카드였다.
+  '요청을 처리하는 데 어려움이 있습니다',
   'Something went wrong',
   'An error occurred',
+
 ];
 // The card, with or without its retry label underneath ("다시 시도"), so the
 // test is "starts with the phrase AND the whole body is short".
@@ -190,9 +194,13 @@ export const APP_ERROR_TEXTS = [
 //   "오류가 발생한 것 같습니다. 다른 작업을 도와드릴까요?"
 // 앞의 사과 문장 때문에 `^` 앵커가 빗나가고, 뒤의 "…것 같습니다"는 어미가 달라
 // 빗나갔습니다. 둘 다 status=ok · chars=31~35로 **노트에 답처럼 저장됐습니다**.
-// 그래서 (a) 사과 문장 하나를 선택적으로 허용하고, (b) "…것 같습니다" 어미를 넣습니다.
+// 20차 실측(2026-12-02): 세 번째 모양은 **"요청을 처리하는 데 어려움이 있습니다.
+// 대신 다른 것을 도와드릴까요?"**(39자)로, '오류/문제'로 시작하지 않아 그대로
+// 노트가 됐습니다. 세 모양 모두 같은 서버 쪽 생성 실패의 옷입니다.
+// 그래서 (a) 사과 문장 하나를 선택적으로 허용하고, (b) "…것 같습니다" 어미와
+// (c) "요청을 처리하는 데 어려움이" 문구를 넣습니다.
 // 길이 상한(≤160)은 그대로 둡니다 — 오류 문구를 설명하는 진짜 답은 깁니다.
-const APP_ERROR_RE = /^(?:(?:죄송합니다|죄송해요|미안합니다|죄송하지만|Sorry)[.!,。\s]*)?(?:오류가 발생했|문제가 발생했|오류가 발생한|문제가 발생한|Something went wrong|An error occurred)/i;
+const APP_ERROR_RE = /^(?:(?:죄송합니다|죄송해요|미안합니다|죄송하지만|Sorry)[.!,。\s]*)?(?:오류가 발생했|문제가 발생했|오류가 발생한|문제가 발생한|요청을 처리하는 데 어려움이|Something went wrong|An error occurred)/i;
 
 // '' when the body is plausible, else the reason status the caller fails with.
 export function answerSanity(markdown, prompt) {
@@ -288,7 +296,15 @@ export class GeminiAdapter extends ProviderAdapter {
     // One cap for "wait for the answer": the in-page loop stops just inside it
     // and the bridge call gets it plus a small margin (2026-11-30, see
     // waitForCompletion). Raise it for a long answer; lower it in tests.
-    this.completionCapMs = num('AI_GW_COMPLETION_MS', 120000);
+    //
+    // 20차(2026-12-02): `--timeout` now raises it too. Live, `--timeout 300`
+    // still stopped at 112 s (the default cap) — the caller's larger budget was
+    // silently ignored while somebody waited for a long answer. The CLI passes
+    // `ctx.completionCapMs` derived from `--timeout` (never below the default),
+    // and AI_GW_COMPLETION_MS still wins when it is set (tests pin it).
+    const envCap = num('AI_GW_COMPLETION_MS', 0);
+    const ctxCap = Number(this.ctx && this.ctx.completionCapMs) || 0;
+    this.completionCapMs = envCap > 0 ? envCap : (ctxCap > 0 ? ctxCap : 120000);
     this.modeAttempts = Math.max(1, num('AI_GW_MODE_ATTEMPTS', 3));
     this.chunkSize = Math.max(200, num('AI_GW_CHUNK', 1800));
     this.strictVersion = String(process.env.AI_GW_STRICT_VERSION ?? '1') !== '0';

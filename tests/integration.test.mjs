@@ -284,6 +284,67 @@ await runSuite('integration', async (t) => {
     t.eq(readIf(join(stateDir, '.mock-sends')), '1', 'slow-real: one send only');
   });
 
+  // 9h. 20차(2026-12-02): Gemini answers with its OWN failure card where the
+  // answer would be. Live, that card is painted by the server's empty generation
+  // and every later send in the same conversation gets it again. One retry, in a
+  // fresh chat, and the verdict says which happened (`recovered=1 tries=2`).
+  const CARD = { t: 'p', c: [{ t: '#text', v: '죄송합니다. 문제가 발생했습니다. 요청을 다시 시도해 주세요.' }] };
+  const REAL = { t: 'p', c: [{ t: '#text', v: '커밋 실패' }] };
+  await withMock({ answers: [CARD, REAL] }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '-p', '오류 카드 뒤 재시도', '-o', out, '--timeout', '90'], { stateDir, lockDir });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'card: exit 0 after the retry');
+    t.eq(v.status, 'ok', 'card: status ok');
+    t.eq(v.recovered, '1', 'card: the verdict says the retry produced the answer');
+    t.eq(v.tries, '2', 'card: two turns reached the page');
+    t.contains(r.stderr, '오류 카드를 그렸다', 'card: the retry note is on stderr');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '2', 'card: exactly two sends');
+    t.eq(readIf(join(stateDir, '.mock-last-prompt')), '오류 카드 뒤 재시도', 'card: the second send carried the same prompt');
+    t.contains(readIf(out) || '', '커밋 실패', 'card: the real answer is what gets written');
+    t.ok(!/new_chat_not_found/.test(v.warnings || ''), 'card: the new chat was found and clicked');
+  });
+
+  // 9i. it keeps answering with the card → exactly two turns, then F-EMPTY with
+  // the reason and the honest tally (never a loop on the person's account).
+  await withMock({ answers: [CARD] }, async ({ stateDir, lockDir }) => {
+    const r = await runCli(['ask', '-p', '계속 오류 카드', '--json', '--timeout', '90'], { stateDir, lockDir });
+    let j = null;
+    try { j = JSON.parse(r.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(r.code, 15, 'card-twice: exit 15');
+    t.eq(j && j.status, 'F-EMPTY', 'card-twice: F-EMPTY');
+    t.eq(j && j.reason, 'app_error_text', 'card-twice: the reason names the card');
+    t.eq(j && j.recovered, 0, 'card-twice: recovered=0');
+    t.eq(j && j.tries, 3, 'card-twice: the new-chat retry, then the one low fallback');
+    t.eq(j && j.fallback, 'low', 'card-twice: the fallback is named');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '3', 'card-twice: two retries at most, never a loop');
+  });
+
+  // 9i2. AI_GW_NO_FALLBACK=1 → the new-chat retry only, no level change.
+  await withMock({ answers: [CARD] }, async ({ stateDir, lockDir }) => {
+    const r = await runCli(['ask', '-p', '낮추지 않기', '--json', '--timeout', '90'], {
+      stateDir, lockDir, env: { AI_GW_NO_FALLBACK: '1' },
+    });
+    let j = null;
+    try { j = JSON.parse(r.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(r.code, 15, 'card-nofallback: exit 15');
+    t.eq(j && j.tries, 2, 'card-nofallback: two turns (the retry only)');
+    t.eq(j && j.fallback, undefined, 'card-nofallback: no level change claimed');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '2', 'card-nofallback: two sends');
+  });
+
+  // 9j. AI_GW_NO_RECOVER=1 → the caller asked for one turn only.
+  await withMock({ answers: [CARD] }, async ({ stateDir, lockDir }) => {
+    const r = await runCli(['ask', '-p', '재시도 끄기', '--timeout', '90'], {
+      stateDir, lockDir, env: { AI_GW_NO_RECOVER: '1' },
+    });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 15, 'card-norecover: exit 15');
+    t.eq(v.reason, 'app_error_text', 'card-norecover: same reason');
+    t.eq(v.recovered, undefined, 'card-norecover: no retry claimed');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '1', 'card-norecover: one send only');
+  });
+
   // 9g. P6 fallback — a daemon whose page object cannot be watched (no cdp/
   // events) must keep the P1~P5 behaviour: the run still answers, and the
   // verdict says the network was not read.
@@ -297,7 +358,6 @@ await runSuite('integration', async (t) => {
     t.eq(j && j.detail && j.detail.net_on, 0, 'net-off: the verdict says the network was not watched');
     t.eq(readIf(out), EXPECTED_MD, 'net-off: answer still extracted');
   });
-
   // 9h. P6 — a turn that arrives with no captured POST is still an answer: the
   // drop rule needs "nothing appeared", not just "no request seen".
   await withMock({ netPosts: 'none' }, async ({ dir, stateDir, lockDir }) => {

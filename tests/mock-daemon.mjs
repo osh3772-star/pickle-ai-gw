@@ -210,6 +210,10 @@ function sendPrompt(state) {
     return;
   }
   state.turns += 1;
+  // Which answer this turn shows (scenario `answers`, indexed by SEND number, so
+  // a new chat followed by a second send shows answers[1] as it would live).
+  if (!Array.isArray(state.turnAnswers)) state.turnAnswers = [];
+  state.turnAnswers.push(Math.max(1, state.sends));
   state.prompt = state.editor;
   state.editor = '';
   state.selectionAll = false;
@@ -242,7 +246,7 @@ function onClick(node, state) {
   }
   if (role === 'level-entry') { state.menu = 'reasoning'; return; }
   if (role === 'send') { sendPrompt(state); return; }
-  if (role === 'newchat') { state.turns = 0; state.prompt = ''; state.menu = null; return; }
+  if (role === 'newchat') { state.turns = 0; state.turnAnswers = []; state.prompt = ''; state.menu = null; return; }
   if (role === 'stop') {
     // The app's own stop gesture: whatever it was painting as "generating",
     // pressing it returns the composer to idle (that is what the adapter uses
@@ -302,11 +306,23 @@ function buildBody(state) {
 
   for (let i = 0; i < state.turns; i++) {
     const content = el('message-content', { class: 'model-response-text markdown' });
-    appendSpec(content, sc.answer || DEFAULT_ANSWER);
+    // `answers` (20th loop) lets a scenario answer differently per send — the
+    // shape a real failure has: the first send is met with the app's error card
+    // and a later turn (after a new chat) is a normal answer.
+    const perSend = Array.isArray(sc.answers) && sc.answers.length ? sc.answers : null;
+    const turnSend = Array.isArray(state.turnAnswers) && state.turnAnswers[i] ? state.turnAnswers[i] : Math.max(1, state.sends);
+    const spec = perSend ? perSend[Math.min(turnSend - 1, perSend.length - 1)] : null;
+    appendSpec(content, spec || sc.answer || DEFAULT_ANSWER);
     if (i === state.turns - 1 && Date.now() < state.generatingUntil) {
       append(content, el('p', {}, [textNode('▍')]));
     }
     append(body, el('model-response', {}, [content]));
+  }
+
+  // The sidebar's 새 채팅 anchor. Always present in the signed-in app; the
+  // gateway's recovery opens a new conversation through it (20th loop).
+  if (state.editorVisible) {
+    append(body, el('a', { class: 'side-nav-sparkle-button', 'aria-label': '새 채팅' }, [textNode('새 채팅')], { role: 'newchat' }));
   }
 
   if (state.menu === 'models' && sc.ui === 'v2') {
