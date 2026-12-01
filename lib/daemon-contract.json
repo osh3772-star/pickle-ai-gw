@@ -6,10 +6,15 @@
   "globals": ["taskSpace"],
   "space": ["acquirePage", "finish"],
   "page": ["evaluate", "goto", "click", "press", "focus", "typeText"],
+  "page_optional": ["cdp", "events"],
   "note": [
     "Only what the gateway actually calls: lib/cdp-bridge.mjs (taskSpace → space.acquirePage → space.finish)",
     "and the page calls made from adapters/gemini.mjs. Adding a name here is a claim that removing it",
     "from pickle-ultra breaks ai-gw, so nothing speculative goes in this file.",
+    "page_optional is the opposite kind of claim: page.cdp(method, params) and page.events() are used by P6",
+    "(lib/netpost.mjs) to read the tab's Network domain, and a daemon without them is NOT incompatible —",
+    "the adapter reports detail.net_on=0 and the pre-P6 rules decide. They stay out of `page` so an older",
+    "daemon keeps passing the contract check.",
     "min_ultra_version is the pickle-ultra tree date the gateway was written against; the daemon does",
     "not report a version yet, so it is checked only when status carries one (see status.version)."
   ]

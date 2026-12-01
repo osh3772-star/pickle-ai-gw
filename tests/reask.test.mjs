@@ -37,6 +37,14 @@ eq('chars-no', shouldReask(timeout({ ...dropped, chars: 40 }), { deadline: 0 }).
 // when a turn already exists.
 eq('stop-no-turn', shouldReask(timeout({ ...dropped, stop_seen: true }), { deadline: 0 }).reask, true, 'a stop button alone is not a turn');
 eq('stop-with-turn', shouldReask(timeout({ ...dropped, turns: 1, stop_seen: true }), { deadline: 0 }).why, 'turns', 'a turn is the real reason not to re-send');
+// 2026-12-01 (P6): the generation POST is the ground truth the page paint is
+// not. A request on the wire means the app IS answering, however little it has
+// painted yet — re-sending would put the same question in the chat twice.
+eq('gen-post-no', shouldReask(timeout({ ...dropped, stop_seen: true, gen_posts: 1 }), { deadline: 0 }).reask, false, 'a generation POST blocks the re-send');
+eq('gen-post-why', shouldReask(timeout({ ...dropped, stop_seen: true, gen_posts: 1 }), { deadline: 0 }).why, 'gen_posts');
+eq('gen-post-slow', shouldReask(timeout({ ...dropped, stop_seen: true, gen_posts: 3, net_on: 1 }), { deadline: Date.now() + 120000 }).reask, false, 'three POSTs and no turn is still a live generation');
+eq('gen-zero-yes', shouldReask(timeout({ ...dropped, stop_seen: true, gen_posts: 0, net_on: 1 }), { deadline: 0 }).reask, true, 'measured zero POSTs + a painted stop is the dropped case');
+eq('gen-unmeasured-yes', shouldReask(timeout(dropped), { deadline: 0 }).reask, true, 'an adapter that does not report the network keeps the old rule');
 
 // Only this one failure shape earns it.
 eq('status-no', shouldReask({ status: STATUS.NET, reason: REASK_REASON, detail: dropped }, { deadline: 0 }).reask, false, 'F-NET is not a dropped prompt');

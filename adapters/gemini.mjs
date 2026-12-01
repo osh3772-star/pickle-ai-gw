@@ -33,6 +33,7 @@ import {
   DEFAULT_REASONING,
 } from '../lib/gemini-mode.mjs';
 import { treeToMarkdown, serializeResponse, DEFAULT_SKIP_CLASSES, DEFAULT_SKIP_LABELS, DEFAULT_SKIP_TAGS } from '../lib/dom2md.mjs';
+import { GEN_POST_RE, GEN_RPCIDS, MAX_RPCS, rpcIdOf, classifyGenerationPost, countGenerationPosts, netSummary, promptDropped, STALE_STOP_NOTE } from '../lib/netpost.mjs';
 import { pageProbe, pageReasoningLevel, pageIsModelOption, findAndTag, tagIndexedOption, clearMarker, selectEditorContents, pageDismissConsent } from './gemini-page.mjs';
 
 export const GEMINI_CFG = {
@@ -226,6 +227,24 @@ function staleClick(e) {
   return /element_not_found|not on the page|stale/i.test(err);
 }
 
+// The daemon-side half of lib/netpost.mjs: the SAME classifier and droppable
+// rule, serialised into the script the daemon runs (the pattern the page
+// functions in adapters/gemini-page.mjs use). Inlined rather than
+// re-implemented, so the rule the unit tests lock is the rule that runs; the
+// module-level constants and the one helper they close over are injected as
+// values next to them.
+function netLibPrelude() {
+  return [
+    `const GEN_POST_RE = new RegExp(${JSON.stringify(GEN_POST_RE.source)}, 'i');`,
+    `const GEN_RPCIDS = ${JSON.stringify(GEN_RPCIDS)};`,
+    `const MAX_RPCS = ${Number(MAX_RPCS)};`,
+    `const rpcIdOf = ${rpcIdOf.toString()};`,
+    `const classifyGenerationPost = ${classifyGenerationPost.toString()};`,
+    `const countGenerationPosts = ${countGenerationPosts.toString()};`,
+    `const promptDropped = ${promptDropped.toString()};`,
+  ].join('\n');
+}
+
 export function chunkText(text, size = 1800) {
   const s = String(text ?? '');
   if (!s.length) return [];
@@ -263,6 +282,14 @@ export class GeminiAdapter extends ProviderAdapter {
     this.modeAttempts = Math.max(1, num('AI_GW_MODE_ATTEMPTS', 3));
     this.chunkSize = Math.max(200, num('AI_GW_CHUNK', 1800));
     this.strictVersion = String(process.env.AI_GW_STRICT_VERSION ?? '1') !== '0';
+    // P6 (19th loop): the tab's own network feed, counted through the daemon's
+    // page.cdp/events. `null` until armed; `{on:false, reason}` on a daemon that
+    // cannot be watched, and every P1~P5 rule stays in force then.
+    this.net = null;
+    this.netSent = 0;
+    // How long a send may leave the page completely unchanged before it is
+    // called dropped (20s; 8s..20s of the completion budget, whichever is less).
+    this.dropMs = Math.max(6000, Math.min(20000, num('AI_GW_DROP_MS', 20000)));
   }
 
   // ---------------------------------------------------------------- page ops
@@ -945,15 +972,145 @@ if (__r.ok) {
     return r;
   }
 
+  // ------------------------------------------------- 3b. network evidence (P6)
+  // "Did the app actually ask Gemini to generate?" — read from the browser's own
+  // network events, never from the page's paint (the stop button lights up on
+  // the click, whether or not a request leaves; measured 2026-12-01: 120s of
+  // stop with ZERO generation POSTs).
+  //
+  // The daemon already hands the page object `cdp(method, params)` and
+  // `events()`, so the adapter enables the CDP Network domain on the tab it is
+  // already driving and drains the events between polls. Nothing is added to
+  // pickle-ultra, nothing is injected into the page, nothing is written to disk,
+  // and the domain dies with the tab. A daemon that does not offer those two
+  // calls is not an error: `on=0` and the pre-P6 rules decide.
+  async armNetWatch(phaseName = 'net_watch') {
+    if (this.net && this.net.on) return this.net;
+    const body = `
+let __ok = false, __reason = '';
+try {
+  if (typeof __page.cdp !== 'function') __reason = 'no_cdp';
+  else if (typeof __page.events !== 'function') __reason = 'no_events';
+  else { await __page.cdp('Network.enable', {}); __ok = true; }
+} catch (e) { __reason = String((e && e.message) || e).slice(0, 200); }
+__aiGwEmit({ ok: __ok, reason: __reason });
+`;
+    let r = null;
+    try {
+      r = await this.phase(phaseName, body, { timeoutMs: 15000 });
+    } catch (e) {
+      // A phase that cannot even run is "cannot be watched", not a failed run:
+      // the completion budget is worth more than a missing optimisation.
+      r = { ok: false, reason: 'phase_failed:' + String((e && e.reason) || (e && e.message) || e).slice(0, 80) };
+    }
+    this.net = { on: !!(r && r.ok), reason: String((r && r.reason) || ''), gen: 0, requests: 0, rpcs: [] };
+    this.ctx.log({ level: 'debug', msg: 'net_watch', on: this.net.on, reason: this.net.reason });
+    return this.net;
+  }
+
+  // Drop what the tab already posted and start the count at zero. Called right
+  // before the send click: a batchexecute POST from conversation loading is not
+  // evidence about this prompt.
+  async drainNet(phaseName = 'net_reset') {
+    if (!this.net || !this.net.on) return { ok: false, gen: 0, requests: 0 };
+    const body = `
+${netLibPrelude()}
+let __acc = { requests: 0, gen: 0, rpcs: [], unknown_rpcs: [], endpoints: [] };
+try {
+  const __evs = await __page.events();
+  __acc = countGenerationPosts(__evs, __acc);
+} catch (e) {
+  __aiGwEmit({ ok: false, error: String((e && e.message) || e).slice(0, 160) });
+}
+__aiGwEmit({ ok: true, ...__acc });
+`;
+    let r = null;
+    try {
+      r = await this.phase(phaseName, body, { timeoutMs: 15000 });
+    } catch (e) {
+      // Failing to drain is not fatal — the next count may include an old POST,
+      // which only makes the gateway more careful (no re-send).
+      r = { ok: false };
+    }
+    this.net.gen = 0;
+    this.net.requests = 0;
+    this.net.rpcs = [];
+    return { ok: !!(r && r.ok), discarded_gen: Number((r && r.gen) || 0), discarded_requests: Number((r && r.requests) || 0) };
+  }
+
+  // Clear the stop state the app left behind for a send it never issued.
+  //
+  // The app's own stop gesture first (it is exactly the "stop what you painted"
+  // button, and on a fake stop it just clears), then — only if that did not
+  // clear it — the app URL again, which rebuilds the composer from the server.
+  // Reached only with proof that this run's send produced no generation request
+  // (submitPrompt's stale guard), so a real answer is never cancelled here.
+  async clearStaleStop(phaseName = 'stop_clear') {
+    const clicked = await this.findTagClick(this.cfg.stop, phaseName).catch(() => ({ ok: false }));
+    if (clicked && clicked.ok) {
+      // Live 2026-12-01: the click is taken (the hit element is the button's own
+      // icon, `onTopIsStop`), but the app needs ~2-3s to drop the button — and a
+      // click that lands while the composer re-renders is dropped entirely. So
+      // the window is 4s, not the 1.5s the first version used.
+      for (let i = 0; i < 10; i++) {
+        await sleep(400);
+        try {
+          const st = await this.probe(phaseName + ':check');
+          if (!st.stop) return { cleared: true, via: 'stop_click', tries: i + 1 };
+        } catch (e) { /* a probe that failed is not a cleared stop */ }
+      }
+    }
+    try { await this.goto(GeminiAdapter.appUrl); } catch (e) { /* the probe below reports it */ }
+    if (this.appSettleMs > 0) await sleep(Math.min(1000, this.appSettleMs));
+    let facts = null;
+    try { facts = await this.waitForApp(); } catch (e) { facts = null; }
+    return { cleared: !!(facts && !facts.stop), via: 'reload', clicked: !!(clicked && clicked.ok) };
+  }
+
   async submitPrompt(prompt) {
     const text = String(prompt ?? '');
     if (!text.trim()) fail(STATUS.BADARG, 'empty_prompt', {});
     this.lastPrompt = text;
 
+    // P6: watch the tab's own network before anything is typed, so the answer
+    // request a click may or may not issue is on the record from its first
+    // millisecond. A daemon without page.cdp/events answers on=0 and the run
+    // continues on the P1~P5 rules (see lib/netpost.mjs).
+    await this.armNetWatch('net_watch');
+
     let facts = await this.probe('submit_pre');
     if (authLike(facts)) fail(STATUS.AUTH, 'login_required', { url: facts.url });
     if (!facts.editor) fail(STATUS.JS, 'editor_missing', { url: facts.url });
-    if (facts.stop) fail(STATUS.BUSY, 'generation_in_progress', { url: facts.url });
+    if (facts.stop) {
+      // A stop button is normally "another generation is running" → F-BUSY. With
+      // the network watched it is only that when a generation request is really
+      // on the wire: this run's own send that left no request behind paints the
+      // same button and then refuses every re-send (19th loop). Clearing it is
+      // allowed only for THIS run's send — a stop button that was already there
+      // when the run started stays the operator's to reset.
+      const stale = !!(this.net && this.net.on && this.netSent > 0 && Number(this.net.gen || 0) === 0);
+      if (!stale) {
+        fail(STATUS.BUSY, 'generation_in_progress', {
+          url: facts.url,
+          ...netSummary(this.net, { gen: this.net ? this.net.gen : 0 }),
+          sent_this_run: this.netSent,
+        });
+      }
+      const cleared = await this.clearStaleStop('stop_clear');
+      this.staleStopCleared = true;
+      process.stderr.write(STALE_STOP_NOTE + '\n');
+      facts = await this.probe('submit_pre_after_stop_clear');
+      if (authLike(facts)) fail(STATUS.AUTH, 'login_required', { url: facts.url, stop_clear: cleared.via || '' });
+      if (!facts.editor) fail(STATUS.JS, 'editor_missing', { url: facts.url, stop_clear: cleared.via || '' });
+      if (facts.stop) {
+        fail(STATUS.BUSY, 'generation_in_progress', {
+          url: facts.url,
+          stop_clear_failed: 1,
+          stop_clear_via: cleared.via || '',
+          ...netSummary(this.net, { gen: this.net ? this.net.gen : 0 }),
+        });
+      }
+    }
 
     await this.clearEditorIfNeeded(facts);
 
@@ -1003,7 +1160,11 @@ if (__r.ok) {
 
     const turnsBefore = Number(check.turns || 0);
     const lenBefore = String(check.lastText || '').length;
+    // P6: the count starts at the click. Whatever the app posted while the
+    // prompt was being typed belongs to the conversation load, not to this send.
+    await this.drainNet('net_reset');
     const sent = await this.send();
+    this.netSent++;
 
     // Watch for the app accepting the prompt before waiting for the answer:
     // a prompt that never left the editor must not be reported as a timeout.
@@ -1079,6 +1240,15 @@ if (__r.ok) {
     const body = `
 const __cfg = ${this.cfgJson(this.cfg)};
 const __pageProbe = ${pageProbe.toString()};
+${netLibPrelude()}
+let __netOn = ${this.net && this.net.on ? 'true' : 'false'};
+let __netErr = '';
+// Re-enable on this exact session: a page that was recreated between phases
+// would otherwise look like a page with no requests at all.
+if (__netOn) {
+  try { await __page.cdp('Network.enable', {}); } catch (e) { __netOn = false; __netErr = 'enable:' + String((e && e.message) || e).slice(0, 120); }
+}
+let __netAcc = { requests: 0, gen: 0, rpcs: [], unknown_rpcs: [], endpoints: [] };
 const __deadline = Date.now() + ${budget};
 const __stableMs = ${this.stableMs};
 const __pollMs = ${this.pollMs};
@@ -1092,8 +1262,13 @@ const __started = Date.now();
 // dropped send, not a slow answer (measured 2026-12-01: a 32,000자 prompt left the
 // page completely unchanged for 185s). Failing here lets the caller re-send in
 // 20s instead of burning the whole completion budget.
-const __dropMs = ${Math.max(8000, Math.min(20000, Math.floor(budget / 3)))};
+const __dropMs = ${Math.max(8000, Math.min(this.dropMs, Math.floor(budget / 3)))};
 while (true) {
+  // P6: the network first, the probe second — a request issued during this poll
+  // belongs to this poll's verdict.
+  if (__netOn) {
+    try { __netAcc = countGenerationPosts(await __page.events(), __netAcc); } catch (e) { __netOn = false; __netErr = 'events:' + String((e && e.message) || e).slice(0, 120); }
+  }
   __facts = await __page.evaluate(__pageProbe, __cfg);
   const __len = String(__facts.lastText || '').length;
   const __turns = Number(__facts.turns || 0);
@@ -1106,16 +1281,42 @@ while (true) {
     __done = 'quiet';
     break;
   }
-  if (!__grew && !__stopSeen && (Date.now() - __started) >= __dropMs) { __done = 'dropped'; break; }
+  if (promptDropped({ netOn: __netOn, genPosts: __netAcc.gen, grew: __grew, stopSeen: __stopSeen, waitedMs: Date.now() - __started, dropMs: __dropMs })) {
+    // P6: with the network watched, "nothing on the wire" outranks the stop
+    // button — it is the app's local paint, not a generation (measured
+    // 2026-12-01: stop from 0.98s for 120s, zero POSTs, no turn, no response).
+    // Without it, the pre-P6 rule stands: an unexplained stop is left alone.
+    __done = 'dropped';
+    break;
+  }
   __lastLen = __len;
   if (Date.now() >= __deadline) { __done = 'timeout'; break; }
   const __left = __deadline - Date.now();
   await new Promise((r) => setTimeout(r, Math.max(100, Math.min(__pollMs, __left))));
 }
-__aiGwEmit({ ok: true, done: __done, facts: __facts, samples: __samples, chars: String(__facts && __facts.lastText || '').length, turns: Number(__facts && __facts.turns || 0), stop_seen: __stopSeen, stable_ms: __stableSince ? Date.now() - __stableSince : 0 });
+__aiGwEmit({ ok: true, done: __done, facts: __facts, samples: __samples, chars: String(__facts && __facts.lastText || '').length, turns: Number(__facts && __facts.turns || 0), stop_seen: __stopSeen, stable_ms: __stableSince ? Date.now() - __stableSince : 0, net_on: __netOn ? 1 : 0, gen_posts: __netAcc.gen, net_requests: __netAcc.requests, gen_rpcs: __netAcc.rpcs, gen_rpcs_unknown: __netAcc.unknown_rpcs, gen_endpoints: __netAcc.endpoints, net_err: __netErr });
 `;
     const r = await this.phase('completion', body, { timeoutMs: Math.min(cap + 6000, budget + 10000) });
     const facts = r.facts || {};
+    // The evidence this poll actually gathered, kept on the adapter: submitPrompt
+    // needs it to tell a real generation from a send the app threw away (the
+    // stop button looks identical in both cases).
+    const netCounted = {
+      gen: Number(r.gen_posts || 0),
+      requests: Number(r.net_requests || 0),
+      rpcs: Array.isArray(r.gen_rpcs) ? r.gen_rpcs : [],
+      unknown_rpcs: Array.isArray(r.gen_rpcs_unknown) ? r.gen_rpcs_unknown : [],
+      endpoints: Array.isArray(r.gen_endpoints) ? r.gen_endpoints : [],
+    };
+    if (this.net) {
+      this.net.gen = netCounted.gen;
+      this.net.requests = netCounted.requests;
+      this.net.rpcs = netCounted.rpcs;
+    }
+    const netFacts = netSummary({ on: !!r.net_on }, netCounted);
+    // A watch that died mid-run says why: an empty count then means "not
+    // measured", and the caller can tell that apart from "measured zero".
+    if (r.net_err) netFacts.net_err = String(r.net_err).slice(0, 160);
     if (authLike(facts) && !facts.editor) {
       fail(STATUS.AUTH, 'session_lost_during_response', { url: facts.url });
     }
@@ -1129,10 +1330,13 @@ __aiGwEmit({ ok: true, done: __done, facts: __facts, samples: __samples, chars: 
         turns: Number(r.turns || 0),
         responses: Number(facts.responses || 0),
         stop_visible: !!facts.stop,
-        stop_seen: false,
+        stop_seen: !!r.stop_seen,
         samples: Number(r.samples || 0),
+        ...netFacts,
         url: facts.url,
-        hint: 'no turn, no response and no stop button appeared — the app never started generating',
+        hint: r.net_on
+          ? 'the app left no generation request on the wire and nothing appeared — it threw the send away'
+          : 'no turn, no response and no stop button appeared — the app never started generating',
       });
     }
     if (r.done === 'quiet') {
@@ -1143,6 +1347,8 @@ __aiGwEmit({ ok: true, done: __done, facts: __facts, samples: __samples, chars: 
         stable_ms: Number(r.stable_ms || 0),
         waited_ms: Date.now() - started,
         samples: Number(r.samples || 0),
+        gen_posts: netCounted.gen,
+        net_on: Number(r.net_on || 0),
         selector_url: facts.url,
       };
     }
@@ -1153,6 +1359,7 @@ __aiGwEmit({ ok: true, done: __done, facts: __facts, samples: __samples, chars: 
       stop_visible: !!facts.stop,
       stop_seen: !!r.stop_seen,
       samples: Number(r.samples || 0),
+      ...netFacts,
       url: facts.url,
       visibility: facts.visibility,
       responses: facts.responses,

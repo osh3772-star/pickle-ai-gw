@@ -252,18 +252,22 @@ Chrome을 띄우지 않고, 페이지가 없으면 `page` 표면만 `unverified`
   상한은 `AI_GW_COMPLETION_MS`(기본 120초, 루프는 8초 일찍 멈춥니다 → 실효 112초)입니다.
   긴 답을 기대하면 `--timeout 300`처럼 늘리되, **같은 프롬프트를 반복해 늘리는 것으로는 해결되지
   않습니다** — 17차에서 2회 연속 같은 자리에서 멈췄습니다.
-- **줄의 `reask=1`은 다릅니다.** 그건 앱이 프롬프트를 버렸다는 뜻(`turns=0 responses=0 chars=0`)이고,
-  실행당 한 번 다시 보냅니다. 2026-12-01 실측으로 **중지 버튼 하나만으로는 재전송을 막지 않습니다** —
+- **줄의 `reask=1`은 다릅니다.** 그건 앱이 프롬프트를 버렸다고 **측정된** 경우이고, 실행당 한 번 다시
+  보냅니다. 2026-12-01 실측으로 **중지 버튼 하나만으로는 재전송을 막지도, 정당화하지도 않습니다** —
   앱은 보내기를 누른 순간 생성 요청과 무관하게 중지 버튼부터 그리고, 16,000자를 넣은 실행에서 요청
-  0건인 채 120초 내내 중지 버튼이 켜져 있었습니다. 그래서 판정은 (i) 20초 동안 턴·응답·중지가
-  **아무것도** 안 나타나면 `dropped`로 조기 종료(P4), (ii) 중지가 보였더라도 `turns=0`이면 재전송
-  대상(P2)입니다. `turns>0`인 `response_timeout`은 "아직 생각 중"이므로 재전송하지 않습니다
-  (중복 질문이 됩니다) — 그때는 쪼개거나 `--timeout`을 올립니다.
-- **남은 한계(2026-12-01 실측, 미수정).** 앱이 중지 버튼을 켠 채 아무것도 시작하지 않는 경우에는
-  재전송이 **시도되지만** `submitPrompt`가 그 중지 버튼을 보고 `F-BUSY generation_in_progress`로
-  끝납니다(실측: 123초 뒤 F-BUSY, `warnings=reask_prompt_dropped`). 실제로 처리 중인 턴과 구별할
-  근거(생성 요청 발신 여부)가 아직 없어서, 지금은 중지 버튼이 꺼진 뒤 스스로 다시 시도하지
-  않습니다. 그 상태를 만나면 질문을 쪼개 다시 보내는 것이 가장 확실한 우회입니다.
+  0건인 채 120초 내내 켜져 있었습니다. 그래서 판정은 (i) **생성 요청(POST) 0건**인 채 20초 동안
+  턴·응답이 늘지 않으면 `dropped`로 조기 종료, (ii) POST가 1건이라도 나갔으면 `turns=0`이어도
+  "아직 생각 중"이므로 재전송하지 않음(중복 질문 방지)입니다.
+- **P6 (19차, 2026-12-01): 판정 근거를 화면에서 네트워크로 옮겼습니다.** 어댑터가 이미 몰고 있는 탭의
+  CDP `Network` 도메인을 켜고(데몬 페이지 객체의 기존 `cdp()`/`events()`를 그대로 씁니다 —
+  `pickle-ultra` 수정 없음, 페이지 주입 없음, 탭이 닫히면 사라짐) `POST …/batchexecute?rpcids=ESY5D`를
+  셉니다. 분류·판정 규칙은 `lib/netpost.mjs`(순수 함수, 단위 테스트), JSON에는 `gen_posts`·`net_on`으로
+  드러납니다. 앱이 보낸 척한 상태(중지 버튼만 켜짐)를 만나면 앱의 **중지 버튼으로 그 상태를 정리하고**
+  같은 탭에서 한 번 다시 보내며 `warnings=stale_stop_cleared`가 붙습니다.
+- **네트워크를 못 읽는 데몬은 P1~P5 그대로.** `page.cdp`/`events`가 없는 데몬(또는 `Network.enable`이
+  실패한 경우)은 `detail.net_on=0`으로 보고하고, 중지 버튼이 보이면 예전처럼 그대로 기다립니다.
+  이때 앱이 보낸 척하는 상태를 만나면 여전히 `F-BUSY`로 끝나므로, 그 자리는 사람이 중지 버튼을
+  한 번 눌러 주는 것이 가장 빠릅니다.
 - **노트 재사용**(`--reuse`)이 같은 질문의 반복 비용을 줄입니다: 한 번 답을 받아 두면 다음은 볼트에서
   바로 나옵니다.
 
@@ -319,6 +323,7 @@ node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.m
 | `AI_GW_APP_WAIT_MS` | 20000 | 앱 셸(입력창/모드버튼/로그인 신호) 대기 상한 |
 | `AI_GW_MENU_MS` | 2500 | 모드 메뉴 열림 대기 |
 | `AI_GW_SEND_MS` | 10000 | 전송 관찰 창 |
+| `AI_GW_DROP_MS` | 20000 | 전송 후 이만큼 아무 변화가 없으면 `dropped`(생성 요청 0건이면 중지 버튼과 무관) |
 | `AI_GW_MODE_ATTEMPTS` | 3 | 모드 재설정 시도 횟수 |
 | `AI_GW_CHUNK` | 1800 | 프롬프트 삽입 청크 크기 |
 | `AI_GW_STRICT_VERSION` | 1 | `Neon`처럼 버전 없는 라벨을 불신 |
@@ -328,7 +333,7 @@ node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.m
 ```bash
 bash tests/run-tests.sh            # 전체 (Chrome·네트워크·pickle-ultra 수정 없음)
 bash tests/run-tests.sh --list     # 스위트 목록
-bash tests/run-tests.sh --only <이름,이름>  (mode, dom2md, serialize, extract, lock, contract, args, bridge, integration, notes, compat, consent)
+bash tests/run-tests.sh --only <이름,이름>  (mode, dom2md, serialize, extract, lock, contract, args, bridge, integration, notes, compat, consent, reask, netpost)
 ```
 
 구성:

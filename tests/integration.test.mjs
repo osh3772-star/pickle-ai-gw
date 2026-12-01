@@ -224,6 +224,93 @@ await runSuite('integration', async (t) => {
     t.eq(j && j.detail && j.detail.stop_seen, false, 'dropped-twice: no stop button seen either');
   });
 
+  // 9d. P6 — the app says "sent" but asks the server nothing (2026-12-01 live:
+  // composer empty, stop button from 0.98s for 120s, ZERO batchexecute POSTs, no
+  // conversation). With the tab's network watched, that is a dropped send after
+  // ~8s even though the stop button is painted; the fake stop state is cleared
+  // through the app's own stop gesture and the ONE re-send lands.
+  await withMock({ fakeStopFirst: true }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(
+      ['ask', '-p', '가짜 중지 상태 재전송', '-o', out, '--json', '--timeout', '60'],
+      { stateDir, lockDir, env: { AI_GW_COMPLETION_MS: '24000' } },
+    );
+    let j = null;
+    try { j = JSON.parse(r.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(r.code, 0, 'fake-stop: exit 0 after the re-send');
+    t.eq(j && j.status, 'ok', 'fake-stop: status ok');
+    t.eq(j && j.detail && j.detail.reask, 1, 'fake-stop: one re-send');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '2', 'fake-stop: exactly two sends on the account');
+    t.contains(r.stderr, '생성 요청(POST)은 0건', 'fake-stop: the reason is on stderr');
+    t.ok((j && j.warnings || []).includes('stale_stop_cleared'), 'fake-stop: the verdict warns the stop state was cleared');
+    t.eq(j && j.detail && j.detail.gen_posts, 1, 'fake-stop: the answer that landed left a generation POST');
+    t.eq(j && j.detail && j.detail.net_on, 1, 'fake-stop: the network was watched');
+    t.eq(readIf(out), EXPECTED_MD, 'fake-stop: the answer is extracted and written');
+  });
+
+  // 9e. P6 — it keeps faking: two sends, no loop, and the JSON names the P6
+  // evidence (a painted stop with zero POSTs) rather than "stop never seen".
+  await withMock({ fakeStop: true }, async ({ stateDir, lockDir }) => {
+    const r = await runCli(
+      ['ask', '-p', '계속 가짜 중지', '--json', '--timeout', '60'],
+      { stateDir, lockDir, env: { AI_GW_COMPLETION_MS: '24000' } },
+    );
+    let j = null;
+    try { j = JSON.parse(r.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(r.code, 12, 'fake-stop-twice: exit 12');
+    t.eq(j && j.status, 'F-TIMEOUT', 'fake-stop-twice: F-TIMEOUT');
+    t.eq(j && j.reason, 'response_timeout', 'fake-stop-twice: reason');
+    t.eq(j && j.detail && j.detail.dropped, 1, 'fake-stop-twice: dropped');
+    t.eq(j && j.detail && j.detail.gen_posts, 0, 'fake-stop-twice: zero generation POSTs is the evidence');
+    t.eq(j && j.detail && j.detail.stop_seen, true, 'fake-stop-twice: the stop button WAS painted');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '2', 'fake-stop-twice: one re-send, not a loop');
+  });
+
+  // 9f. P6 — the other side of the line: a generation POST IS on the wire and the
+  // answer is merely slow (no turn yet). The gateway must wait, never re-send:
+  // a second question in the person's chat is the failure mode being prevented.
+  await withMock({ slowNoTurn: true }, async ({ stateDir, lockDir }) => {
+    const r = await runCli(
+      ['ask', '-p', '느린 진짜 생성', '--json', '--timeout', '60'],
+      { stateDir, lockDir, env: { AI_GW_COMPLETION_MS: '24000' } },
+    );
+    let j = null;
+    try { j = JSON.parse(r.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(r.code, 12, 'slow-real: exit 12');
+    t.eq(j && j.status, 'F-TIMEOUT', 'slow-real: F-TIMEOUT');
+    t.eq(j && j.detail && j.detail.dropped, undefined, 'slow-real: not a dropped send');
+    t.eq(j && j.detail && j.detail.gen_posts, 1, 'slow-real: the POST was seen');
+    t.eq(j && j.detail && j.detail.reask, undefined, 'slow-real: no re-send');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '1', 'slow-real: one send only');
+  });
+
+  // 9g. P6 fallback — a daemon whose page object cannot be watched (no cdp/
+  // events) must keep the P1~P5 behaviour: the run still answers, and the
+  // verdict says the network was not read.
+  await withMock({ hidePageMethods: ['cdp'] }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '-p', '감시 없는 데몬', '-o', out, '--json', '--timeout', '20'], { stateDir, lockDir });
+    let j = null;
+    try { j = JSON.parse(r.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(r.code, 0, 'net-off: exit 0');
+    t.eq(j && j.status, 'ok', 'net-off: status ok');
+    t.eq(j && j.detail && j.detail.net_on, 0, 'net-off: the verdict says the network was not watched');
+    t.eq(readIf(out), EXPECTED_MD, 'net-off: answer still extracted');
+  });
+
+  // 9h. P6 — a turn that arrives with no captured POST is still an answer: the
+  // drop rule needs "nothing appeared", not just "no request seen".
+  await withMock({ netPosts: 'none' }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '-p', '관측 안 된 POST', '-o', out, '--json', '--timeout', '20'], { stateDir, lockDir });
+    let j = null;
+    try { j = JSON.parse(r.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(r.code, 0, 'net-none: exit 0');
+    t.eq(j && j.status, 'ok', 'net-none: the answer still counts');
+    t.eq(j && j.detail && j.detail.gen_posts, 0, 'net-none: no POST was counted');
+    t.eq(j && j.detail && j.detail.net_on, 1, 'net-none: the watch was on');
+  });
+
   // 10. a long prompt (many chunks, newlines) arrives exactly.
   await withMock({}, async ({ dir, stateDir, lockDir }) => {
     const prompt = Array.from({ length: 30 }, (_, i) => `줄 ${i + 1}: 마크다운 **굵게** 와 \`code\` — ${'가나다라'.repeat(6)}`).join('\n');

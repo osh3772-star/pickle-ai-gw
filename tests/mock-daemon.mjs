@@ -25,6 +25,18 @@
 //                          stop button — the "prompt dropped" shape (→ F-TIMEOUT
 //                          response_timeout with drops=1)
 //   dropFirstSend: true    only the first send is dropped, the next one lands
+//   fakeStop: true         every send empties the composer and paints the stop
+//                          button forever, but no turn, no answer and NO
+//                          generation POST — the app "sending" without asking
+//                          the server (2026-12-01 live: 120s of stop, 0 POSTs)
+//   fakeStopFirst: true    only the first send does that; the next one lands
+//   slowNoTurn: true       a generation POST leaves and the stop button stays,
+//                          but no turn/answer ever appears — a genuinely slow
+//                          answer the gateway must NOT treat as dropped
+//   netPosts: 'none'       the app never posts a generation request (default:
+//                          'gen', a batchexecute POST with rpcids=ESY5D)
+//   hidePageMethods: [..]  the page object does not offer these calls (e.g.
+//                          'cdp' — a daemon that cannot be watched, P6 fallback)
 //   answer: tree spec      what the assistant answer contains
 //   hideSpaceMethods: [..] the daemon does not offer these space calls (contract drift)
 //   statusProtocol / statusVersion / statusMethods: what `status` advertises
@@ -124,6 +136,8 @@ function newPageState() {
     prompt: '',
     generatingUntil: 0,
     sends: 0,
+    netEnabled: false,
+    netEvents: [],
   };
   if (sc.auth === 'login') {
     p.url = 'https://accounts.google.com/signin/v2/identifier?continue=https%3A%2F%2Fgemini.google.com%2Fapp';
@@ -134,6 +148,26 @@ function newPageState() {
     p.modeVisible = false;
   }
   return p;
+}
+
+// The app's answer request, as the browser reports it (2026-12-01 live: POST to
+// /_/BardChatUi/data/batchexecute?rpcids=ESY5D). Only recorded once the test
+// page has had Network.enable called on it, exactly like CDP.
+function netGenerationPost(state, rpc = 'ESY5D') {
+  if (sc.netPosts === 'none') return;
+  if (!state.netEnabled) return;
+  state.netEvents = state.netEvents || [];
+  state.netEvents.push({
+    method: 'Network.requestWillBeSent',
+    params: {
+      type: 'Fetch',
+      request: {
+        url: 'https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=' + rpc + '&rt=c',
+        method: 'POST',
+        postData: 'f.req=%5B%5B%5B%22' + rpc + '%22%5D%5D%5D',
+      },
+    },
+  });
 }
 
 function sendPrompt(state) {
@@ -152,11 +186,35 @@ function sendPrompt(state) {
     try { writeFileSync(join(stateDir, '.mock-sends'), String(state.sends)); } catch {}
     return;
   }
+  // The "sent in the UI, never asked the server" shape: composer empty, stop
+  // button painted, and nothing else — no turn, no answer, no generation POST.
+  if (sc.fakeStop || (sc.fakeStopFirst && state.sends === 1)) {
+    try { writeFileSync(join(stateDir, '.mock-last-prompt'), state.editor); } catch {}
+    state.prompt = state.editor;
+    state.editor = '';
+    state.selectionAll = false;
+    state.generatingUntil = Date.now() + 3600 * 1000;
+    try { writeFileSync(join(stateDir, '.mock-sends'), String(state.sends)); } catch {}
+    return;
+  }
+  // A real, slow answer: the POST did leave, the page just has nothing to show
+  // yet. The gateway must wait, not re-send.
+  if (sc.slowNoTurn) {
+    netGenerationPost(state);
+    try { writeFileSync(join(stateDir, '.mock-last-prompt'), state.editor); } catch {}
+    state.prompt = state.editor;
+    state.editor = '';
+    state.selectionAll = false;
+    state.generatingUntil = Date.now() + 3600 * 1000;
+    try { writeFileSync(join(stateDir, '.mock-sends'), String(state.sends)); } catch {}
+    return;
+  }
   state.turns += 1;
   state.prompt = state.editor;
   state.editor = '';
   state.selectionAll = false;
   state.generatingUntil = sc.stopForever ? Date.now() + 3600 * 1000 : Date.now() + Number(sc.streamMs != null ? sc.streamMs : 250);
+  netGenerationPost(state);
   // What the page actually received — lets a test prove that a long prompt
   // arrived intact through chunked insertion, not just that a send happened.
   try { writeFileSync(join(stateDir, '.mock-last-prompt'), state.prompt); } catch {}
@@ -185,7 +243,13 @@ function onClick(node, state) {
   if (role === 'level-entry') { state.menu = 'reasoning'; return; }
   if (role === 'send') { sendPrompt(state); return; }
   if (role === 'newchat') { state.turns = 0; state.prompt = ''; state.menu = null; return; }
-  if (role === 'stop') return;
+  if (role === 'stop') {
+    // The app's own stop gesture: whatever it was painting as "generating",
+    // pressing it returns the composer to idle (that is what the adapter uses
+    // to clear a fake stop state before a re-send).
+    state.generatingUntil = 0;
+    return;
+  }
 }
 
 function appendSpec(parent, spec) {
@@ -324,6 +388,21 @@ class FakePage {
   constructor(state, label) {
     this.state = state;
     this.label = label;
+    // Scenario knob: a daemon page that does not offer these calls at all
+    // (P6's fallback path asks `typeof __page.cdp`).
+    for (const m of sc.hidePageMethods || []) this[m] = undefined;
+  }
+  // The daemon's own CDP passthrough; Network.enable turns the fake tab's
+  // network recording on, like the real domain on a real session.
+  async cdp(method) {
+    if (method === 'Network.enable') this.state.netEnabled = true;
+    return {};
+  }
+  // Network events since the last drain, in CDP's shape.
+  async events() {
+    const out = this.state.netEvents || [];
+    this.state.netEvents = [];
+    return out;
   }
   doc() {
     return makeDocument(decorate(buildBody(this.state), this.state), { url: this.state.url, title: 'Gemini' });
