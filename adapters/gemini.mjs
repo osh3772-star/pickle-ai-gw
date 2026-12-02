@@ -36,7 +36,7 @@ import { treeToMarkdown, serializeResponse, DEFAULT_SKIP_CLASSES, DEFAULT_SKIP_L
 import { GEN_POST_RE, GEN_RPCIDS, MAX_RPCS, rpcIdOf, classifyGenerationPost, countGenerationPosts, netSummary, promptDropped, STALE_STOP_NOTE } from '../lib/netpost.mjs';
 import {
   pageProbe, pageReasoningLevel, pageIsModelOption, findAndTag, tagIndexedOption, clearMarker, selectEditorContents, pageDismissConsent,
-  pageTagChatMenu, pageTagChatDeleteItem, pageTagChatConfirm, pageChatGone,
+  pageOpenChatMenu, pageClickChatDeleteItem, pageClickChatConfirm, pageChatGone,
 } from './gemini-page.mjs';
 
 // Conversation id from a Gemini URL (`https://gemini.google.com/app/<id>`).
@@ -159,7 +159,17 @@ export const GEMINI_CFG = {
     '[role="button"][aria-label*="옵션 더보기"]',
     'button[aria-label*="more" i]',
   ],
-  chatMenuItems: ['[role="menuitem"]', 'gem-menu-item', 'button[role="menuitem"]', 'mat-menu-item'],
+  chatMenuItems: [
+    '[role="menuitem"]',
+    'gem-menu-item',
+    'gem-menu [role="menuitem"]',
+    'mat-menu-item',
+    '.mat-mdc-menu-item',
+    'button[role="menuitem"]',
+    '.cdk-overlay-pane [role="menuitem"]',
+    'mat-menu button',
+    '.cdk-overlay-pane button',
+  ],
   // Exact labels (trimmed, case-folded). "삭제" is the row action; the dialog's
   // confirm button carries the same word.
   chatDeleteLabels: ['삭제', '삭제하기', 'Delete'],
@@ -1594,35 +1604,25 @@ __aiGwEmit({ ok: true, url: String(__r || '') });
     }
   }
 
-  // Tag an element with a page function and click it with the same guard the
-  // rest of this adapter uses (exact target already resolved, so a painting
-  // artifact on the way is forced through and reported, never silently).
-  async tagClickWith(fn, arg, phaseName, timeoutMs) {
+  // Run one page function that reports what it found and does its own click.
+  //
+  // Why not the adapter's usual tag-then-`__page.click`: measured live
+  // 2026-12-02, a coordinate click on the sidebar row's ⋯ is ACKed but the
+  // menu never opens (Material icon button in a hover row); the page's own
+  // `element.click()` does open it. These three steps therefore click in the
+  // page and report `clicked`/what they saw — the same gesture
+  // pageDismissConsent already uses — and Node decides from the reported facts.
+  async runInPage(fn, arg, phaseName, timeoutMs) {
     const body = `
-const __tag = ${fn.toString()};
-const __clear = ${clearMarker.toString()};
-const __arg = ${JSON.stringify({ ...arg, marker: this.cfg.marker })};
-await __page.evaluate(__clear, { marker: __arg.marker });
-const __r = await __page.evaluate(__tag, __arg);
-if (!__r || !__r.ok) { __aiGwEmit({ ok: false, reason: (__r && __r.reason) || 'not_found', detail: __r || null }); }
-else {
-  try {
-    let __forced = '';
-    let __c = null;
-    try { __c = await __page.click(__r.selector); }
-    catch (e) {
-      const __m = String((e && e.message) || e);
-      if (!/click_blocked|not_visible|no_box/.test(__m)) throw e;
-      __forced = __m.slice(0, 120);
-      __c = await __page.click(__r.selector, { force: true });
-    }
-    __aiGwEmit({ ok: true, selector: __r.selector, text: __r.text || '', detail: __r, clicked: (__c && __c.clicked) || '', forced: __forced });
-  } catch (e) {
-    __aiGwEmit({ ok: false, reason: 'click_failed', error: String((e && e.message) || e).slice(0, 300) });
-  }
-}
+const __fn = ${fn.toString()};
+const __r = await __page.evaluate(__fn, ${JSON.stringify({ ...arg, marker: this.cfg.marker })});
+__aiGwEmit({ ...(__r || {}), ok: !!(__r && __r.ok) });
 `;
-    return this.phase(phaseName, body, { timeoutMs: timeoutMs || Math.min(12000, Math.max(2000, this.ctx.deadline - Date.now())) });
+    const r = await this.phase(phaseName, body, {
+      timeoutMs: timeoutMs || Math.min(12000, Math.max(2000, this.ctx.deadline - Date.now())),
+    });
+    this.ctx.log({ level: 'debug', msg: 'chat_step', phase: phaseName, ok: !!r.ok, reason: r.reason || '', text: r.text || r.row_text || '', items: r.items || undefined });
+    return r;
   }
 
   // Delete one conversation through the web UI: row ⋯ → 삭제 → confirm dialog,
@@ -1634,28 +1634,35 @@ else {
   async deleteChat(id) {
     const cfg = this.cfg;
     const rowArg = { id, rowSelectors: cfg.chatRow, menuSelectors: cfg.chatMenu };
-    let open = await this.tagClickWith(pageTagChatMenu, rowArg, 'chat_menu');
+    let open = await this.runInPage(pageOpenChatMenu, rowArg, 'chat_menu');
     if (!open.ok) {
-      // The sidebar list can paint a beat after the answer; one retry.
+      // The sidebar list can paint a beat after the answer (and a hover row's
+      // button can be late); one retry.
       await sleep(this.chatStepMs);
-      open = await this.tagClickWith(pageTagChatMenu, rowArg, 'chat_menu_retry');
+      open = await this.runInPage(pageOpenChatMenu, rowArg, 'chat_menu_retry');
     }
-    if (!open.ok) fail(STATUS.JS, 'chat_menu_not_found', { id, why: open.reason || '', seen: open.detail || null });
+    if (!open.ok) fail(STATUS.JS, 'chat_menu_not_found', { id, why: open.reason || '', seen: open });
     if (this.chatStepMs > 0) await sleep(this.chatStepMs);
 
-    let item = await this.tagClickWith(pageTagChatDeleteItem, {
-      menuSelectors: cfg.chatMenuItems,
-      labels: cfg.chatDeleteLabels,
-    }, 'chat_delete_item');
-    if (!item.ok) fail(STATUS.JS, 'chat_delete_item_not_found', { id, why: item.reason || '', seen: item.detail || null });
+    const itemArg = { menuSelectors: cfg.chatMenuItems, labels: cfg.chatDeleteLabels };
+    let item = await this.runInPage(pageClickChatDeleteItem, itemArg, 'chat_delete_item');
+    if (!item.ok) {
+      // A menu that closed between the click and this phase is one more open.
+      await sleep(Math.max(300, this.chatStepMs));
+      try { await this.runInPage(pageOpenChatMenu, rowArg, 'chat_menu_reopen'); } catch (e) { /* reported below */ }
+      await sleep(Math.max(300, this.chatStepMs));
+      item = await this.runInPage(pageClickChatDeleteItem, itemArg, 'chat_delete_item_retry');
+    }
+    if (!item.ok) fail(STATUS.JS, 'chat_delete_item_not_found', { id, why: item.reason || '', seen: item });
     if (this.chatStepMs > 0) await sleep(this.chatStepMs);
 
-    let confirm = await this.tagClickWith(pageTagChatConfirm, {
+    const confirmArg = {
       dialogSelectors: cfg.chatDialog,
       buttonSelectors: cfg.chatDialogButtons,
       labels: cfg.chatDeleteLabels,
-    }, 'chat_confirm');
-    if (!confirm.ok) fail(STATUS.JS, 'chat_confirm_not_found', { id, why: confirm.reason || '', seen: confirm.detail || null });
+    };
+    const confirm = await this.runInPage(pageClickChatConfirm, confirmArg, 'chat_confirm');
+    if (!confirm.ok) fail(STATUS.JS, 'chat_confirm_not_found', { id, why: confirm.reason || '', seen: confirm });
 
     // The app answers the confirm with an async delete; poll briefly for the row
     // to disappear rather than declaring success on the click alone.

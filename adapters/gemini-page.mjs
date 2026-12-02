@@ -330,13 +330,19 @@ export function selectEditorContents(arg) {
 // is serialised with Function.prototype.toString(), so it cannot close over
 // anything defined here.
 
-// 1. Tag the ⋯ button of the row whose href is /app/<arg.id>.
-export function pageTagChatMenu(arg) {
+// 1. Open the row's ⋯ menu (href = /app/<arg.id>) with a DOM click.
+//
+// Live 2026-12-02: a coordinate click (the daemon's `page.click` on a tagged
+// selector) on this button does NOT open the menu — the button is a Material
+// icon button inside a hover row, and the click is acknowledged but Angular
+// never runs its handler. `element.click()` in the page does open it (measured:
+// overlay 0 → 6608 bytes, items 대화 공유 / 고정 / 이름 변경 / … / 삭제). So the
+// gesture here is the page's own click, the same one pageDismissConsent uses.
+export function pageOpenChatMenu(arg) {
   const a = arg || {};
   const id = String(a.id || '');
   const sels = a.rowSelectors || [];
   const menuSels = a.menuSelectors || [];
-  const marker = a.marker || 'data-ai-gw-pick';
   const up = (e) => (e && (e.parentElement || e.parentNode)) || null;
   const idOf = (h) => {
     const m = String(h == null ? '' : h).match(/\/app\/([A-Za-z0-9_-]+)/);
@@ -352,19 +358,6 @@ export function pageTagChatMenu(arg) {
     } catch (err) { return true; }
   };
   const txt = (e) => String((e && (e.innerText != null ? e.innerText : e.textContent)) || '').replace(/\s+/g, ' ').trim();
-  // Which row is this element in? The nearest ancestor anchor that carries an
-  // /app/<id> href — that, not document order, says whose menu button it is.
-  const rowIdOf = (e) => {
-    let c = e;
-    for (let i = 0; i < 8 && c; i++) {
-      if (c.nodeType === 1 && c.getAttribute) {
-        const v = idOf(c.getAttribute('href'));
-        if (v) return v;
-      }
-      c = up(c);
-    }
-    return '';
-  };
   let row = null;
   let rows = 0;
   for (let i = 0; i < sels.length; i++) {
@@ -372,17 +365,14 @@ export function pageTagChatMenu(arg) {
     try { l = document.querySelectorAll(sels[i]); } catch (err) { l = null; }
     if (!l || !l.length) continue;
     for (let k = 0; k < l.length; k++) {
-      const h = l[k].getAttribute ? l[k].getAttribute('href') : '';
-      const hid = idOf(h);
+      const hid = idOf(l[k].getAttribute ? l[k].getAttribute('href') : '');
       if (hid) rows += 1;
       if (!row && hid === id) row = l[k];
     }
   }
-  if (!row) return { ok: false, reason: 'row_not_found', id: id, rows: rows };
-  // The row's own container: walk up a few levels and take the first level that
-  // holds THIS conversation and nothing else (`li > a + ⋯` in the measured UI).
-  // "Only this id" is what keeps the button of a neighbouring row out: a
-  // container with two conversations is too high to tell whose button is whose.
+  if (!row) return { ok: false, reason: 'row_not_found', id: id, rows: rows, menu_open: 0 };
+  // Only a container that holds THIS conversation and no other row can say whose
+  // button is whose (li > a + ⋯); a container with two conversations is too high.
   const idsIn = (c) => {
     const out = [];
     for (let i = 0; i < sels.length; i++) {
@@ -414,32 +404,27 @@ export function pageTagChatMenu(arg) {
     if (ids.length !== 1 || ids[0] !== id) continue;
     target = firstMenuIn(c);
   }
-  // Shape the ancestor walk cannot see: the ⋯ lives inside the row's own anchor.
-  // Then the nearest-anchor rule answers, and it is still the exact id.
-  if (!target) {
-    for (let i = 0; i < menuSels.length && !target; i++) {
-      let l = null;
-      try { l = document.querySelectorAll(menuSels[i]); } catch (err) { l = null; }
-      if (!l || !l.length) continue;
-      for (let k = 0; k < l.length; k++) {
-        if (rowIdOf(l[k]) !== id || !vis(l[k])) continue;
-        target = l[k];
-        break;
-      }
+  if (!target) return { ok: false, reason: 'menu_button_not_found', id: id, rows: rows, row_text: txt(row).slice(0, 80), menu_open: 0 };
+  let clicked = false;
+  try {
+    if (typeof target.click === 'function') { target.click(); clicked = true; }
+    else if (typeof MouseEvent === 'function' && target.dispatchEvent) {
+      target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      clicked = true;
     }
+  } catch (err) {
+    return { ok: false, reason: 'menu_click_failed', id: id, error: String((err && err.message) || err).slice(0, 120), menu_open: 0 };
   }
-  if (!target) return { ok: false, reason: 'menu_button_not_found', id: id, rows: rows, row_text: txt(row).slice(0, 80) };
-  if (target.setAttribute) target.setAttribute(marker, '1');
-  return { ok: true, selector: '[' + marker + '="1"]', id: id, rows: rows, text: txt(target).slice(0, 80), row_text: txt(row).slice(0, 80) };
+  return { ok: clicked, reason: clicked ? '' : 'menu_click_unavailable', id: id, rows: rows, text: String((target.getAttribute && target.getAttribute('aria-label')) || '').slice(0, 80), row_text: txt(row).slice(0, 80), menu_open: 1 };
 }
 
-// 2. Tag the menu's own delete item (exact label after trimming) inside the
-// open menu. The label list is the caller's, so a menu whose wording changed
-// fails loudly here instead of clicking a neighbour.
-export function pageTagChatDeleteItem(arg) {
+// 2. Click the menu's own delete item (exact label after trimming). The label
+// list is the caller's; live 2026-12-02 the item is a
+// `button.mat-mdc-menu-item[role=menuitem]` with the text `삭제`.
+export function pageClickChatDeleteItem(arg) {
   const a = arg || {};
   const sels = a.menuSelectors || [];
-  const marker = a.marker || 'data-ai-gw-pick';
+  const marker = a.marker || '';
   const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').replace(/[…\.]+$/, '').trim().toLowerCase();
   const labels = (a.labels || []).map((s) => norm(s));
   const vis = (e) => {
@@ -452,6 +437,35 @@ export function pageTagChatDeleteItem(arg) {
     } catch (err) { return true; }
   };
   const txt = (e) => String((e && (e.innerText != null ? e.innerText : e.textContent)) || '');
+  // What the popup actually looks like, for the day the menu moves: the overlay
+  // and the short labels inside it. Diagnostic only — recorded in the failure.
+  const menuShape = () => {
+    try {
+      const over = document.querySelector('.cdk-overlay-container') || document.querySelector('mat-menu') || document.querySelector('gem-menu') || document.querySelector('[role="menu"]');
+      const root = over || document.body;
+      const sample = [];
+      const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+      for (let i = 0; i < all.length && sample.length < 10; i++) {
+        const t = txt(all[i]).replace(/\s+/g, ' ').trim();
+        if (!t || t.length > 24) continue;
+        if (!/삭제|delete|이름|공유|고정|보관|노트북/i.test(t)) continue;
+        const r = all[i].getBoundingClientRect ? all[i].getBoundingClientRect() : { width: 0, height: 0 };
+        sample.push({
+          tag: String(all[i].tagName || '').toLowerCase(),
+          cls: String(all[i].getAttribute ? (all[i].getAttribute('class') || '') : '').slice(0, 60),
+          role: String(all[i].getAttribute ? (all[i].getAttribute('role') || '') : ''),
+          text: t.slice(0, 24),
+          w: Math.round(r.width || 0),
+        });
+      }
+      return {
+        overlay: over ? String(over.tagName || '').toLowerCase() + '.' + String((over.getAttribute && over.getAttribute('class')) || '').slice(0, 40) : '',
+        menu_sample: sample,
+      };
+    } catch (err) {
+      return { overlay: '', menu_sample: [], shape_error: String((err && err.message) || err).slice(0, 120) };
+    }
+  };
   const cands = [];
   for (let i = 0; i < sels.length; i++) {
     let l = null;
@@ -466,19 +480,25 @@ export function pageTagChatDeleteItem(arg) {
     seen.push(t.slice(0, 30));
     if (!target && vis(cands[i]) && labels.indexOf(t) >= 0) target = cands[i];
   }
-  if (!target) return { ok: false, reason: 'delete_item_not_found', items: seen.slice(0, 12) };
-  if (target.setAttribute) target.setAttribute(marker, '1');
-  return { ok: true, selector: '[' + marker + '="1"]', text: norm(txt(target)).slice(0, 40), items: seen.slice(0, 12) };
+  if (!target) return { ok: false, reason: 'delete_item_not_found', items: seen.slice(0, 12), ...menuShape() };
+  try {
+    if (typeof target.click === 'function') target.click();
+    else if (typeof MouseEvent === 'function' && target.dispatchEvent) target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    else return { ok: false, reason: 'delete_click_unavailable', items: seen.slice(0, 12) };
+  } catch (err) {
+    return { ok: false, reason: 'delete_click_failed', error: String((err && err.message) || err).slice(0, 120), items: seen.slice(0, 12) };
+  }
+  if (marker && target.setAttribute) target.setAttribute(marker, '1');
+  return { ok: true, clicked: 1, text: norm(txt(target)).slice(0, 40), items: seen.slice(0, 12) };
 }
 
-// 3. Tag the confirm button inside the delete dialog that the item opened.
-// Only a button INSIDE a visible dialog counts, so the sidebar's own menu (which
-// may still be in the DOM) can never be pressed twice.
-export function pageTagChatConfirm(arg) {
+// 3. Click the confirm button inside the delete dialog that the item opened.
+// Only a button INSIDE a visible dialog counts. Live 2026-12-02: the dialog's
+// buttons are `취소` and `삭제`.
+export function pageClickChatConfirm(arg) {
   const a = arg || {};
   const dialogSels = a.dialogSelectors || [];
   const buttonSels = a.buttonSelectors || ['button', '[role="button"]'];
-  const marker = a.marker || 'data-ai-gw-pick';
   const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase();
   const labels = (a.labels || []).map((s) => norm(s));
   const vis = (e) => {
@@ -514,8 +534,14 @@ export function pageTagChatConfirm(arg) {
     if (!target && vis(cands[i]) && labels.indexOf(t) >= 0) target = cands[i];
   }
   if (!target) return { ok: false, reason: 'confirm_button_not_found', buttons: seen.slice(0, 8), dialog: txt(dialog).slice(0, 120) };
-  if (target.setAttribute) target.setAttribute(marker, '1');
-  return { ok: true, selector: '[' + marker + '="1"]', text: norm(txt(target)).slice(0, 40), buttons: seen.slice(0, 8), dialog: txt(dialog).slice(0, 120) };
+  try {
+    if (typeof target.click === 'function') target.click();
+    else if (typeof MouseEvent === 'function' && target.dispatchEvent) target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    else return { ok: false, reason: 'confirm_click_unavailable', buttons: seen.slice(0, 8) };
+  } catch (err) {
+    return { ok: false, reason: 'confirm_click_failed', error: String((err && err.message) || err).slice(0, 120), buttons: seen.slice(0, 8) };
+  }
+  return { ok: true, clicked: 1, text: norm(txt(target)).slice(0, 40), buttons: seen.slice(0, 8), dialog: txt(dialog).slice(0, 120) };
 }
 
 // 4. Did it go? The row's href must be gone from the sidebar AND the page must

@@ -517,6 +517,11 @@ function decorate(body, state) {
   };
   walk(body, '');
   for (const [p, node] of map) {
+    // A page script clicks with `element.click()`, which the real DOM routes to
+    // the app's own handler — so the fake element must have one too (2026-12-02:
+    // the chat-cleanup page functions click in-page, because a coordinate click
+    // on the row's ⋯ does not open the real menu).
+    if (node.meta && !node.meta.onClick) node.meta = { ...node.meta, onClick: (n) => onClick(n, state) };
     const origSet = node.setAttribute.bind(node);
     const origRemove = node.removeAttribute.bind(node);
     node.setAttribute = (n, v) => {
