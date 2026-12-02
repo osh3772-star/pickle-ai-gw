@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { runSuite } from './lib/assert.mjs';
 import { startMock, runCli, verdict, tempDir, cleanup, readIf } from './lib/harness.mjs';
-import { chatIdOf } from '../adapters/gemini.mjs';
+import { chatIdOf, GeminiAdapter } from '../adapters/gemini.mjs';
 
 const FAST = { AI_GW_CHAT_STEP_MS: '10', AI_GW_CHAT_DELETE_MS: '8000' };
 const CARD = { t: 'p', c: [{ t: '#text', v: '죄송합니다. 문제가 발생했습니다. 요청을 다시 시도해 주세요.' }] };
@@ -177,4 +177,43 @@ await runSuite('chat-cleanup', async (t) => {
     t.eq(j && j.deleted, 1, 'json: deleted is a number');
     t.eq(j && j.ok, true, 'json: ok is still true');
   });
+
+  // --- 8. the id that only appeared when the run ended (live 2026-12-02) ---
+  // A run that ends F-TIMEOUT while the app is still generating sits on `/app`
+  // when the send is tracked and gets `/app/<id>` a moment later. The cleanup
+  // reads the tab once more before deciding, so that chat is still deleted.
+  {
+    const make = (start, url) => {
+      const ctx = {
+        space: 'test',
+        pageLabel: 'test',
+        deadline: Date.now() + 5000,
+        timeoutMs: 5000,
+        model: '4-neon',
+        reasoning: 'high',
+        log: () => {},
+        bridge: {
+          run: async () => ({ code: 0, stderr: '', ms: 1, stdout: '@@AI-GW@@{"ok":true,"url":"' + url + '"}\n' }),
+        },
+      };
+      const a = new GeminiAdapter(ctx);
+      a.chats = { started: true, start, created: [] };
+      a.deleteChat = async (id) => ({ id, verified: true, ms: 1 });
+      return a;
+    };
+    const late = make('', 'https://gemini.google.com/app/c9');
+    const lateOut = await late.cleanupChats({});
+    t.eq(lateOut.state, 'deleted', 'late-id: an id first seen at cleanup time is deleted');
+    t.eq((lateOut.deleted[0] || {}).id, 'c9', 'late-id: the deleted id is the one the tab showed');
+
+    const kept = make('keep1', 'https://gemini.google.com/app/keep1');
+    const keptOut = await kept.cleanupChats({});
+    t.eq(keptOut.state, 'skipped_existing', 'late-id: the chat the run started on is still not deleted');
+    t.eq(keptOut.deleted, [], 'late-id: nothing to delete');
+
+    const keepFlag = make('', 'https://gemini.google.com/app/c9');
+    keepFlag.deleteChat = async () => { throw new Error('must not be called'); };
+    const flagOut = await keepFlag.cleanupChats({ keep: true });
+    t.eq(flagOut.state, 'kept', 'late-id: --keep-chat still deletes nothing');
+  }
 });

@@ -1680,13 +1680,20 @@ __aiGwEmit({ ok: true, gone: !!__out.gone, rows: __out.rows, href_id: __out.href
   // menu moved would be a worse outcome than one stale row.
   async cleanupChats({ keep = false } = {}) {
     const out = { state: '', start: this.chats.start || '', created: this.chats.created.slice(), deleted: [], failed: [] };
-    if (keep) { out.state = 'kept'; return out; }
-    if (!out.created.length) { out.state = out.start ? 'skipped_existing' : 'skipped_none'; return out; }
     // The run's own deadline has usually expired by now (the last phase was the
     // answer); give the cleanup its own small budget, then hand the old one back.
     const savedDeadline = this.ctx.deadline;
     this.ctx.deadline = Date.now() + this.chatDeleteMs;
     try {
+      // Read the tab ONE more time before deciding. Live 2026-12-02: a run that
+      // ended F-TIMEOUT while the app was still generating had only `/app` at
+      // send time and got its `/app/<id>` a moment later — the id was created by
+      // this run and is exactly the junk the cleanup exists for. Deciding on the
+      // pre-timeout sample alone left that conversation behind.
+      await this.trackChat('chat_cleanup_pre');
+      out.created = this.chats.created.slice();
+      if (keep) { out.state = 'kept'; return out; }
+      if (!out.created.length) { out.state = out.start ? 'skipped_existing' : 'skipped_none'; return out; }
       for (const id of out.created) {
         try {
           const r = await this.deleteChat(id);
