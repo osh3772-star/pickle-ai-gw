@@ -133,7 +133,9 @@ await runSuite('integration', async (t) => {
   });
 
   // 2f. 21차(2026-12-02): `4 Hydrogen` — the model the live session still
-  // answered on. It has no 사고 수준 row, so the run pins the model alone.
+  // answered on. 22차 corrected it: Hydrogen has the same 사고 수준 row as Neon,
+  // so the run pins a level for it too (default 높음, and `--reasoning low`
+  // sticks — the pill then paints `Hydrogen` without a level).
   await withMock({ ui: 'v2', model: '4 Hydrogen' }, async ({ dir, stateDir, lockDir }) => {
     const out = join(dir, 'answer.md');
     const r = await runCli(['ask', '--model', '4-hydrogen', '-p', '수소 한 번', '-o', out, '--timeout', '25'], { stateDir, lockDir });
@@ -141,17 +143,61 @@ await runSuite('integration', async (t) => {
     t.eq(r.code, 0, 'hydrogen: exit 0');
     t.eq(v.status, 'ok', 'hydrogen: status ok');
     t.eq(v.model, '4-hydrogen', 'hydrogen: the verdict names the model');
-    t.eq(v.reasoning, '', 'hydrogen: no level is claimed');
+    t.eq(v.reasoning, 'high', 'hydrogen: the default level is pinned like any other model');
     t.contains(v.mode, '4 Hydrogen', 'hydrogen: the mode readback names 4 Hydrogen');
+    t.contains(v.mode, '높음', 'hydrogen: the mode readback names the level');
     t.eq(v.attempts, '0', 'hydrogen: an already-pinned Hydrogen needs no reset');
+    t.ok(!String(v.warnings || '').includes('reasoning_ignored'), 'hydrogen: the level is no longer dropped');
     t.eq(readIf(out), EXPECTED_MD, 'hydrogen: the answer is written');
-    // A level asked for a model that has none is not an error: it is ignored and
-    // the verdict says so, instead of F-MODEL reasoning_unknown.
-    const r2 = await runCli(['ask', '--model', '4-hydrogen', '--reasoning', 'low', '-p', '수소 낮음?', '-o', join(dir, 'b.md'), '--timeout', '25'], { stateDir, lockDir });
+    // A level the caller asks for is applied, not ignored: from 높음 to 낮음, and
+    // the readback then comes from the menu because the pill drops 낮음.
+    const r2 = await runCli(['ask', '--model', '4-hydrogen', '--reasoning', 'low', '-p', '수소 낮음', '-o', join(dir, 'b.md'), '--timeout', '25'], { stateDir, lockDir });
     const v2 = verdict(r2.stdout);
     t.eq(r2.code, 0, 'hydrogen+level: exit 0');
     t.eq(v2.status, 'ok', 'hydrogen+level: still answers');
-    t.contains(v2.warnings || '', 'reasoning_ignored', 'hydrogen+level: the dropped level is named');
+    t.eq(v2.reasoning, 'low', 'hydrogen+level: 낮음 is what the run reports');
+    t.contains(v2.mode, '4 Hydrogen · 낮음', 'hydrogen+level: the readback names Hydrogen at 낮음');
+    t.contains(v2.warnings || '', 'reasoning_from_menu', 'hydrogen+level: the level came from the menu selection');
+  });
+
+  // 2f2. 22차: the live E2E shape as a mock — Hydrogen sitting at 낮음 (pill
+  // `Hydrogen`) and `--reasoning high` must move it to `Hydrogen 높음`.
+  await withMock({ ui: 'v2', model: '4 Hydrogen', reasoning: '낮음' }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '--model', '4-hydrogen', '--reasoning', 'high', '-p', '수소 높음', '-o', out, '--timeout', '25'], { stateDir, lockDir });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'hydrogen-high: exit 0');
+    t.ok(Number(v.attempts) >= 1, 'hydrogen-high: a reset attempt is recorded', 'attempts=' + v.attempts);
+    t.eq(v.reasoning, 'high', 'hydrogen-high: the run reports 높음');
+    t.contains(v.mode, '4 Hydrogen · 높음', 'hydrogen-high: the pill came back as Hydrogen 높음');
+    t.eq(readIf(out), EXPECTED_MD, 'hydrogen-high: the answer is written');
+  });
+
+  // 2f3. 22차: the same trap at 낮음 for Neon, which is the default state — a run
+  // that asks for 낮음 must accept the level-less pill instead of F-MODEL.
+  await withMock({ ui: 'v2', reasoning: '낮음' }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '--reasoning', 'low', '-p', '낮음 그대로', '-o', out, '--timeout', '25'], { stateDir, lockDir });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'low-state: exit 0');
+    t.eq(v.status, 'ok', 'low-state: status ok');
+    t.eq(v.attempts, '0', 'low-state: already on 낮음, no reset');
+    t.eq(v.reasoning, 'low', 'low-state: the verdict reports 낮음');
+    t.contains(v.mode, '4 Neon · 낮음', 'low-state: the level-less pill reads as 낮음');
+    t.eq(readIf(out), EXPECTED_MD, 'low-state: the answer is written');
+  });
+
+  // 2f4. 22차: `4 카본` is locked on a Pro account — pressing the row selects
+  // nothing, so a run that asks for it must end F-MODEL and send no prompt.
+  await withMock({ ui: 'v2', lockedModels: ['4 Carbon'] }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '--model', '4-carbon', '--reasoning', 'high', '-p', '카본 잠김', '-o', out, '--timeout', '25'], { stateDir, lockDir });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 11, 'carbon-locked: exit 11');
+    t.eq(v.status, 'F-MODEL', 'carbon-locked: F-MODEL');
+    t.eq(v.reason, 'mode_not_applied', 'carbon-locked: reason');
+    t.ok(!exists(out), 'carbon-locked: no answer file');
+    t.ok(!exists(join(stateDir, '.mock-last-prompt')), 'carbon-locked: prompt never sent');
   });
 
   // 2g. asking for 4 Neon when the app sits on Hydrogen → the adapter switches
@@ -405,7 +451,7 @@ await runSuite('integration', async (t) => {
     t.eq(r.code, 0, 'hydrogen ladder: exit 0 after the model switch');
     t.eq(v.status, 'ok', 'hydrogen ladder: status ok');
     t.eq(v.model, '4-hydrogen', 'hydrogen ladder: the verdict names the model that answered');
-    t.eq(v.reasoning, '', 'hydrogen ladder: no level is claimed for Hydrogen');
+    t.eq(v.reasoning, 'low', 'hydrogen ladder: the last rung pins 낮음, the level that answered');
     t.eq(v.recovered, '1', 'hydrogen ladder: recovered=1');
     t.eq(v.tries, '4', 'hydrogen ladder: card, retry, low, hydrogen');
     t.eq(v.fallback, 'hydrogen', 'hydrogen ladder: the last rung is named');

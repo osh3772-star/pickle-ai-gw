@@ -111,8 +111,8 @@ await runSuite('mode', async (t) => {
   t.ok(!isReasoningOption('낮음\n속도 및 효율성', 'high'), 'v2 option: 낮음 row rejected for high');
 
   // --- 21차(2026-12-02): `4 Hydrogen` — the model that still answered while
-  // `4 Neon` drew its error card on every level. It has no 사고 수준 row, so the
-  // run has to be able to name it and to pin it without a level.
+  // `4 Neon` drew its error card on every level. The run has to be able to name
+  // it and to pin it.
   const hspec = parseModelSpec('4-hydrogen');
   t.eq([hspec.version, hspec.name, hspec.label], ['4', 'hydrogen', '4 Hydrogen'], 'hydrogen: 4-hydrogen parses to "4 Hydrogen"');
   t.eq(parseModelSpec('hydrogen').name, 'hydrogen', 'hydrogen: versionless name parses');
@@ -123,12 +123,43 @@ await runSuite('mode', async (t) => {
   t.ok(!isModelOption('일상생활 지원\n4 Hydrogen', '4-neon'), 'hydrogen: the Hydrogen row is not 4 Neon');
   t.ok(!isModelOption('심층 분석\n4 Neon\n신규', '4-hydrogen'), 'hydrogen: the Neon row is not Hydrogen');
   t.eq(parseModeLabel('일상생활 지원\n4 Hydrogen').model, { version: '4', name: 'hydrogen' }, 'hydrogen: menu row carries the version');
-  t.ok(!modelSupportsReasoning('4-hydrogen'), 'hydrogen: has no 사고 수준 row');
+
+  // --- 22차(2026-12-02): live, `4 Hydrogen` DOES have a 사고 수준 row (same
+  // 낮음/보통/높음 as Neon; `높음` moved the pill to `현재 Hydrogen 높음 모드 사용
+  // 중`). The 21차 code mistook the pill's 낮음 omission for "this model has no
+  // level", and that is the bug this block pins shut.
+  t.ok(modelSupportsReasoning('4-hydrogen'), 'hydrogen: has a 사고 수준 row like every other model');
   t.ok(modelSupportsReasoning('4-neon'), 'reasoning: Neon still has a level');
   t.ok(modelSupportsReasoning('2.5-pro'), 'reasoning: Pro still has a level');
+  t.ok(
+    modeMatches(pillH, { model: '4-hydrogen', reasoning: 'low', attested: { model: '일상생활 지원\n4 Hydrogen' } }).ok,
+    'hydrogen: 4 Hydrogen with the level omitted reads as 낮음'
+  );
+  const hHigh = parseModeLabel('모드 선택 도구 열기, 현재 Hydrogen 높음 모드 사용 중');
+  t.eq(hHigh.reasoning, 'high', 'hydrogen: the pill paints the level when it is not 낮음');
+  t.ok(
+    modeMatches(hHigh, { model: '4-hydrogen', reasoning: 'high', attested: { model: '일상생활 지원\n4 Hydrogen' } }).ok,
+    'hydrogen: Hydrogen 높음 is what --model 4-hydrogen --reasoning high asks for'
+  );
+  t.ok(!modeMatches(hHigh, { model: '4-hydrogen', reasoning: 'low' }).ok, 'hydrogen: Hydrogen 높음 is not 낮음');
+  t.ok(
+    !modeMatches(pillH, { model: '4-hydrogen', reasoning: 'high', attested: { model: '일상생활 지원\n4 Hydrogen' } }).ok,
+    'hydrogen: a level-less Hydrogen pill is no proof of 높음'
+  );
   const pinnedH = modeMatches(parseModeLabel('Hydrogen'), { model: '4-hydrogen', reasoning: '', attested: { model: '일상생활 지원\n4 Hydrogen' } });
   t.ok(pinnedH.ok, 'hydrogen: a version-less pill passes with no level when the run clicked the row');
   t.eq(formatMode(pinnedH.parsed), '4 Hydrogen', 'hydrogen: the verdict names the model the row carried');
+
+  // --- 22차: `4 카본` is a real row in the picker, locked on this Pro account
+  // (자물쇠). It must be nameable (a row the parser cannot name is a row a menu
+  // read misreads) and must never satisfy a request for another model.
+  t.eq([parseModelSpec('4-carbon').version, parseModelSpec('4-carbon').name], ['4', 'carbon'], 'carbon: 4-carbon parses');
+  t.eq(parseModelSpec('4 카본').name, 'carbon', 'carbon: the Korean form parses too');
+  t.ok(isModelOption('코드 및 복잡한 작업\n4 카본', '4-carbon'), 'carbon: the picker row matches 4 Carbon');
+  t.ok(looksLikeModel('코드 및 복잡한 작업\n4 카본'), 'carbon: the row is a model row, not a submenu entry');
+  t.ok(!isModelOption('코드 및 복잡한 작업\n4 카본', '4-neon'), 'carbon: the locked row is not 4 Neon');
+  t.ok(modeMatches(parseModeLabel('코드 및 복잡한 작업\n4 카본'), { model: '4-neon' }).reasons.includes('model_name'), 'carbon: a page stuck on Carbon is never accepted as Neon');
+  t.ok(modelSupportsReasoning('4-carbon'), 'carbon: the row carries levels as well');
 
   // --- 21차(2026-12-02): the pill lost the version (live: "모드 선택 도구 열기,
   // 현재 Neon 모드 사용 중", menu read gave nothing, strict=1 → F-MODEL
@@ -150,6 +181,34 @@ await runSuite('mode', async (t) => {
   t.ok(
     !modeMatches(parseModeLabel('Neon\n낮음'), { model: '4-neon', reasoning: 'high', attested: clicked }).ok,
     'attest: the version cannot hide a wrong level'
+  );
+
+  // --- 22차(2026-12-02): the pill drops the level when it is 낮음 (`Neon`,
+  // `Hydrogen`). Reading that as "level unknown" is what ended every run in the
+  // default state as F-MODEL/reasoning_unknown — Hydrogen was only where it was
+  // first noticed.
+  const lowPill = parseModeLabel('모드 선택 도구 열기, 현재 Neon 모드 사용 중');
+  t.eq(lowPill.reasoning, null, 'low pill: no level painted');
+  const implied = modeMatches(lowPill, { model: '4-neon', reasoning: 'low', attested: clicked });
+  t.ok(implied.ok, 'low pill: asked 낮음 + no level painted = a match');
+  t.ok(implied.warnings.includes('reasoning_low_implied'), 'low pill: the verdict says the level was implied');
+  t.eq(implied.parsed.reasoning, 'low', 'low pill: the effective mode carries 낮음');
+  t.eq(formatMode(implied.parsed), '4 Neon · 낮음', 'low pill: the verdict mode names 낮음');
+  t.ok(
+    !modeMatches(lowPill, { model: '4-neon', reasoning: 'high', attested: clicked }).ok,
+    'low pill: the omission is not evidence for 높음'
+  );
+  t.ok(
+    modeMatches(lowPill, { model: '4-neon', reasoning: 'high' }).reasons.includes('reasoning_unknown'),
+    'low pill: asking 높음 with no level on the pill still needs the menu'
+  );
+  t.ok(
+    !modeMatches({ model: { version: '4', name: 'neon' }, reasoning: null, raw: 'Neon 자동 모드' }, { model: '4-neon', reasoning: 'low' }).ok,
+    'low pill: a pill that mentions 자동 is never read as 낮음'
+  );
+  t.ok(
+    !modeMatches({ model: null, reasoning: null, raw: '' }, { model: '4-neon', reasoning: 'low' }).ok,
+    'low pill: no model, no implication (the model has to be named)'
   );
 
   // --- reasoning aliases

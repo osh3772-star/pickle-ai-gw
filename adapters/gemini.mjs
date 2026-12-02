@@ -719,13 +719,30 @@ __aiGwEmit({ ok: true, facts: __facts, polls: __polls });
     const pillMatch = modeMatches(parsed, { ...wanted, attested });
     let out = { facts, label, parsed, match: pillMatch, source: 'pill', menu: null };
     if (pillMatch.ok && pillMatch.parsed) out.parsed = pillMatch.parsed;
+    // Two reasons to ask the menu: the pill could not settle the question at
+    // all (`model_unknown` / `model_version_unknown` / `reasoning_unknown`), or
+    // it settled it only by 22차's convention that a missing level means 낮음.
+    // That convention is worth one confirmation against the menu's own selected
+    // 사고 수준 row (`reasoning_from_menu`); if the menu cannot be read, the
+    // pill's implication stands rather than failing a correct run.
+    const impliedLow = pillMatch.warnings.includes('reasoning_low_implied');
     const inconclusive = pillMatch.reasons.some((r) => r === 'model_unknown' || r === 'model_version_unknown' || r === 'reasoning_unknown');
-    if (!pillMatch.ok && inconclusive) {
+    if ((!pillMatch.ok && inconclusive) || impliedLow) {
       const menu = await this.readMenuMode(phaseName + '_menu');
       out.menu = menu;
+      const menuReasoning = menu && menu.parsed ? menu.parsed.reasoning : null;
       if (menu.ok && menu.parsed && menu.parsed.model) {
         const menuMatch = modeMatches(menu.parsed, { ...wanted, attested });
+        if (menuReasoning) menuMatch.warnings.push('reasoning_from_menu');
         out = { facts, label: menu.label, parsed: menuMatch.parsed || menu.parsed, match: menuMatch, source: 'menu', menu };
+      } else if (menuReasoning && parsed && parsed.model) {
+        // 2026-12 UI seen live: the picker does not always mark its rows, so the
+        // selected MODEL cannot be read — the level submenu still marks its own
+        // pick. Take the level from the menu and the model from the pill.
+        const merged = { ...parsed, raw: [parsed.raw, menu.parsed.raw].filter(Boolean).join(' '), reasoning: menuReasoning };
+        const mergedMatch = modeMatches(merged, { ...wanted, attested });
+        mergedMatch.warnings.push('reasoning_from_menu');
+        out = { facts, label: menu.label || label, parsed: mergedMatch.parsed || merged, match: mergedMatch, source: 'menu', menu };
       }
     }
     return out;
@@ -824,9 +841,13 @@ if (!__row) {
   }
 
   async ensureModelAndReasoning() {
-    // 2026-12-02 (21차): `4 Hydrogen` has no 사고 수준 row, so the level is not
-    // part of that mode. Pinning one would wait for a row that never appears
-    // (`reasoning_unknown` → F-MODEL); the run pins the model alone instead.
+    // 22차(2026-12-02): every model in the 2026-12 picker has a 사고 수준 row,
+    // `4 Hydrogen` included — measured live (the submenu opened with
+    // 낮음/보통/높음 and `높음` moved the pill to `현재 Hydrogen 높음 모드 사용 중`).
+    // The 21차 note that said otherwise was reading a pill that omits the level
+    // at 낮음 as "this model has none"; modeMatches() now reads that omission as
+    // 낮음. So the level is pinned for Hydrogen too (and reset when the pill
+    // shows it, `Hydrogen 보통`).
     const wantsReasoning = modelSupportsReasoning(this.ctx.model || DEFAULT_MODEL);
     const wanted = {
       model: this.ctx.model || DEFAULT_MODEL,

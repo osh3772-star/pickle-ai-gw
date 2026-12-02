@@ -235,6 +235,9 @@ function onClick(node, state) {
     return;
   }
   if (role === 'model-option') {
+    // `4 카본` is locked on a Pro account: the row is in the picker but pressing
+    // it selects nothing (measured 2026-12-02, 자물쇠).
+    if (Array.isArray(sc.lockedModels) && sc.lockedModels.includes(node.meta.model)) { state.menu = sc.ui === 'v2' ? null : 'models'; return; }
     if (sc.modeStuck) { state.menu = null; return; }
     state.model = node.meta.model || firstLine(node.meta.text);
     // The current UI closes the picker as soon as a model is chosen.
@@ -272,10 +275,12 @@ function buildBody(state) {
 
   if (state.modeVisible && sc.ui === 'v2') {
     const disp = String(state.model || '').replace(/^\s*\d+(?:\.\d+)?\s*/, '') || state.model;
-    // 21차(2026-12-02): `4 Hydrogen` has no 사고 수준, so the live pill paints the
-    // model name alone ("현재 Hydrogen 모드 사용 중"). The mock follows it so the
-    // no-level path is the one tested.
-    const lvl = /hydrogen/i.test(String(state.model || '')) ? '' : ' ' + state.reasoning;
+    // 22차(2026-12-02), live: the pill paints the level only when it is not
+    // 낮음 — `Neon 높음` / `Hydrogen 높음`, but plain `Neon` / `Hydrogen` at 낮음.
+    // The 21차 mock special-cased Hydrogen; the real rule is the level omission
+    // for every model, and that is what used to be misread as
+    // `reasoning_unknown`.
+    const lvl = state.reasoning && state.reasoning !== '낮음' ? ' ' + state.reasoning : '';
     const btn = el(
       'button',
       { 'aria-label': `모드 선택 도구 열기, 현재 ${disp}${lvl} 모드 사용 중`, title: 'mode' },
