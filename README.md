@@ -1,7 +1,7 @@
 # ai-gw — 멀티-AI 웹 게이트웨이
 
 여러 AI 웹 앱(Gemini · ChatGPT · Claude)에 **같은 계약**으로 질문하고, 답변을 **노트 볼트**(Obsidian식 MD)로 받는 게이트웨이입니다.
-1호 어댑터는 **Gemini `4 Neon` · `높음`** 으로, 프롬프트를 보내기 **직전에** 모드를 읽어 확인하고 다르면 메뉴로 재설정한 뒤 다시 읽어 확인합니다. 확인되지 않으면 **보내지 않고** `F-MODEL`로 끝납니다.
+1호 어댑터는 **Gemini `4 Neon` · `높음`** 으로, 프롬프트를 보내기 **직전에** 모드를 읽어 확인하고 다르면 메뉴로 재설정한 뒤 다시 읽어 확인합니다. 확인되지 않으면 **보내지 않고** `F-MODEL`로 끝납니다. `--model 4-hydrogen`도 지원합니다(Hydrogen에는 사고 수준이 없어 `--reasoning`을 생략합니다).
 같은 질문은 노트에서 먼저 찾고, 없을 때만 브라우저를 깨웁니다(`--reuse` 기본).
 
 ```
@@ -59,7 +59,7 @@ cd /workspace/ai-gw
 ./bin/ai-gw-live --keep-daemon ask -p "…" # 같은 셀 호출 안에서 여러 번 돌 때
 ```
 
-주요 옵션: `--provider gemini|chatgpt|claude`, `--model 4-neon`, `--reasoning high|standard|low|auto`,
+주요 옵션: `--provider gemini|chatgpt|claude`, `--model 4-neon`(`4-hydrogen` 등), `--reasoning high|standard|low|auto`,
 `-p/--prompt`, `-f/--prompt-file`(`-` = stdin), `-o/--out`,
 `--no-reuse` / `--reuse` / `--max-age 24h`, `--json`, `--stdout`,
 `--state-dir`(기본 `/workspace/pickle-ultra/.state`), `--timeout <초>`(기본 180),
@@ -210,6 +210,11 @@ Chrome을 띄우지 않고, 페이지가 없으면 `page` 표면만 `unverified`
   하위 메뉴로 옮긴 경우, 메뉴를 열어 `selected` 표시가 붙은 **모델 행**(`심층 분석 / 4 Neon`)과
   **사고수준 행**(`높음 / 매우 철저함`)을 읽습니다. 버전을 알약에서 못 읽는다고 `F-MODEL`로
   끊지 않고, 메뉴가 실제로 표시하는 값을 근거로 삼습니다.
+  ③ 21차(2026-12-02) — 메뉴조차 `selected`를 안 그리는 UI(실측: 알약 `Neon
+  보통`, 메뉴에 표시 없음)에서는
+  **이번 실행이 직접 누른 행**이 버전의 근거가 됩니다: 누른 행이 요청한 버전(`4 Neon`)을 담고 있고
+  알약이 같은 모델 이름(+사고 수준)을 보이면 통과하며, `warnings=model_version_from_click`으로
+  어디서 온 버전인지 남깁니다. 클릭 없이 알약만 보고 통과하지는 않습니다(예전 엄격함 그대로).
   다르면 `4 Neon` → `사고 수준 → 높음`을 골라 클릭하고 **다시 읽어** 확인합니다.
   `2.5 Pro 자동` 같은 상태로 보내는 사고를 원천 차단하는 지점입니다.
 - **클릭은 한 스크립트 안에서**: 행 찾기 → 표시 → 클릭을 서로 다른 phase 로 나누면 그 사이
@@ -282,7 +287,14 @@ Gemini가 답 대신 **자기 오류 카드**를 답변 자리에 그리는 일�
 죄송합니다. 문제가 발생했습니다. 요청을 다시 시도해 주세요.
 오류가 발생한 것 같습니다. 다른 작업을 도와드릴까요?
 요청을 처리하는 데 어려움이 있습니다. 대신 다른 것을 도와드릴까요?   ← 20차에 추가(그전엔 노트로 저장됨)
+요청하신 작업을 처리하는 중에 오류가 발생했습니다. 다시 시도해 주시겠어요?  ← 21차에 추가(19·20차엔 통과됨)
 ```
+
+21차 정정(2026-12-02 09:38~09:42 실측): 네 번째 모양은 문장 첫머리가 `요청하신 작업을 처리하는 중에`라
+`^` 앵커가 빗나가 **43자짜리 카드가 status=ok · recovered=1로 노트에 두 번 저장**됐습니다(Q3·Q5).
+이제 `answerSanity()`는 두 조건을 봅니다 — (a) 짧은 본문이 실패 문장으로 **시작**하면 카드,
+(b) 짧은 본문이 실패 문구를 **포함하고** 재시도/도움 제안(`다시 시도해 주시겠어요?`, `도와드릴까요` 등)으로
+끝나면 카드. 길이 상한(≤160자)은 그대로라, 오류 문구를 설명하는 진짜 답은 걸리지 않습니다.
 
 **어디서 오는가(측정).** 게이트웨이 쪽 요청 모양의 문제가 아닙니다 — 같은 탭의 생성 POST는 200으로 답하고
 `wrb.fr` 프레임(`[[null,null,null,null,true]]`)을 돌려주는데 **본문이 없습니다**(CDP `Network.getResponseBody`로
@@ -291,16 +303,25 @@ Gemini가 답 대신 **자기 오류 카드**를 답변 자리에 그리는 일�
 생성(특히 사고 수준이 있는 모드)이 간헐적으로 빈 응답을 돌려주는 것**이고, 앱이 그 자리에 카드를 그립니다
 (같은 조건이 08:32에는 28.5초에 정상 응답 — 영구 고장이 아니라 구간성).
 
-**그래서 하는 일(상한 있음, 실행당 최대 두 번의 추가 턴):**
+**그래서 하는 일(상한 있음, 실행당 최대 세 번의 추가 턴):**
 
 | 실패 모양 | 복구 | 줄에 남는 것 |
 |---|---|---|
 | 카드(`app_error_text`) | 새 대화에서 같은 모드로 한 번 더 | `recovered=1 tries=2` / 실패 시 `recovered=0` |
 | 카드가 또 나옴 | `낮음`으로 한 번 더 | `fallback=low` (+ 성공 시 `recovered=1 tries=3`) |
-| 타임아웃 + `turns=0 chars=0 stop_visible=false` (중지 버튼조차 없는 빈 생성) | 곧바로 `낮음`으로 한 번 | `fallback=low` (실패 시 `recovered=0`) |
+| `낮음`도 카드/빈 생성 | **`4 Hydrogen`으로 모델을 바꿔 한 번 더** | `fallback=hydrogen model=4-hydrogen` (+ 성공 시 `recovered=1 tries=4`) |
+| 타임아웃 + `turns=0 chars=0 stop_visible=false` (중지 버튼조차 없는 빈 생성) | 곧바로 `낮음`으로 한 번, 그것도 안 되면 `4 Hydrogen` | `fallback=low` → `fallback=hydrogen` (실패 시 `recovered=0`) |
 
+- **`4 Hydrogen` 사다리(21차, 2026-12-02 실측).** 같은 세션·같은 탭에서 `4 Neon`은 보통/새 대화/낮음
+  어느 것으로도 답을 주지 않았고(2분+, 카드 3연속), 그 사이 사람이 모드만 `일상생활 지원 · 4 Hydrogen`으로
+  바꾸자 `지구에서 가장 큰 바다는 태평양입니다.`가 정상으로 왔습니다(스크린샷 `evidence/hydrogen.png`).
+  Hydrogen에는 **사고 수준 행이 없어** `reasoning`을 비워 핀합니다(비우지 않으면 `reasoning_unknown`으로
+  `F-MODEL`). 그래서 Hydrogen으로 답한 노트·줄은 `model=4-hydrogen reasoning=""`로 적히고,
+  `detail.asked_model`이 원래 요청을 보존합니다. 사다리가 다 실패하면 줄은 **요청한 모델**을 그대로 적고
+  `fallback=hydrogen`·`detail.fallbacks=low,hydrogen`으로 시도한 경로를 남깁니다.
+- `4 Hydrogen`이 메뉴에 없는 UI에서는 이 사다리가 `row_missing`으로 조용히 건너뛰어집니다(15·20차 동작 그대로).
 - 중지 버튼이 **켜져 있는** 느린 답변은 예전 규칙 그대로 기다립니다(재전송 없음).
-- `AI_GW_NO_RECOVER=1` = 한 턴만, `AI_GW_NO_FALLBACK=1` = 새 대화 재시도까지만.
+- `AI_GW_NO_RECOVER=1` = 한 턴만, `AI_GW_NO_FALLBACK=1` = 새 대화 재시도까지만(낮춤·Hydrogen 전환 없음).
 - 낮춰서 받은 답은 `reasoning=low`(실제로 답한 모드)로 노트·줄에 적히고 `fallback=low`가 이유를 말합니다.
   품질이 중요한 호출자는 `AI_GW_NO_FALLBACK=1`로 끄고 `--reasoning low`를 직접 쓰면 됩니다.
 

@@ -187,7 +187,7 @@ export function pageReasoningLevel(text) {
 // Page-side twin of lib/gemini-mode.mjs isModelOption (same reason as
 // pageReasoningLevel: no closure over module scope).
 export function pageIsModelOption(text, model) {
-  const WORDS = 'neon|네온|flash|pro(?:\\s*exp)?|ultra';
+  const WORDS = 'neon|네온|flash|pro(?:\\s*exp)?|ultra|hydrogen';
   const canon = (w) => {
     const v = String(w || '').trim().toLowerCase().replace(/\s+/g, ' ');
     if (v === '네온') return 'neon';

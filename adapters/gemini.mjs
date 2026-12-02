@@ -27,8 +27,8 @@ import {
   isReasoningOption,
   parseReasoningOption,
   looksLikeModel,
-  normalizeReasoning,
   formatMode,
+  modelSupportsReasoning,
   DEFAULT_MODEL,
   DEFAULT_REASONING,
 } from '../lib/gemini-mode.mjs';
@@ -682,7 +682,7 @@ __aiGwEmit({ ok: true, facts: __facts, polls: __polls });
 
   // Read the mode the page is really in: pill first (cheap, no gesture), then
   // the menu when the pill cannot settle the model version or the level.
-  async readModeState(phaseName, wanted) {
+  async readModeState(phaseName, wanted, attested = null) {
     const pill = await this.readMode(phaseName);
     let facts = pill.facts;
     let label = pill.label;
@@ -692,14 +692,16 @@ __aiGwEmit({ ok: true, facts: __facts, polls: __polls });
       label = this.labelOf(facts.mode);
       parsed = parseModeLabel(label);
     }
-    const pillMatch = modeMatches(parsed, wanted);
+    const pillMatch = modeMatches(parsed, { ...wanted, attested });
     let out = { facts, label, parsed, match: pillMatch, source: 'pill', menu: null };
+    if (pillMatch.ok && pillMatch.parsed) out.parsed = pillMatch.parsed;
     const inconclusive = pillMatch.reasons.some((r) => r === 'model_unknown' || r === 'model_version_unknown' || r === 'reasoning_unknown');
     if (!pillMatch.ok && inconclusive) {
       const menu = await this.readMenuMode(phaseName + '_menu');
       out.menu = menu;
       if (menu.ok && menu.parsed && menu.parsed.model) {
-        out = { facts, label: menu.label, parsed: menu.parsed, match: modeMatches(menu.parsed, wanted), source: 'menu', menu };
+        const menuMatch = modeMatches(menu.parsed, { ...wanted, attested });
+        out = { facts, label: menu.label, parsed: menuMatch.parsed || menu.parsed, match: menuMatch, source: 'menu', menu };
       }
     }
     return out;
@@ -798,7 +800,19 @@ if (!__row) {
   }
 
   async ensureModelAndReasoning() {
-    const wanted = { model: this.ctx.model || DEFAULT_MODEL, reasoning: this.ctx.reasoning || DEFAULT_REASONING, strictVersion: this.strictVersion };
+    // 2026-12-02 (21차): `4 Hydrogen` has no 사고 수준 row, so the level is not
+    // part of that mode. Pinning one would wait for a row that never appears
+    // (`reasoning_unknown` → F-MODEL); the run pins the model alone instead.
+    const wantsReasoning = modelSupportsReasoning(this.ctx.model || DEFAULT_MODEL);
+    const wanted = {
+      model: this.ctx.model || DEFAULT_MODEL,
+      reasoning: wantsReasoning ? this.ctx.reasoning || DEFAULT_REASONING : '',
+      strictVersion: this.strictVersion,
+    };
+    // The menu row this run clicks. The 2026-12 UI takes the version off the
+    // pill, so a readback that only shows the model name is checked against the
+    // row we actually clicked rather than failing as `model_version_unknown`.
+    let attested = null;
     const log = [];
 
     // The consent banner first (2026-11-30): while it covers the composer, the
@@ -863,7 +877,7 @@ if (!__row) {
     log.push({ step: 'initial', source: state.source, label: state.label, reasons: state.match.reasons });
 
     for (let attempt = 1; attempt <= this.modeAttempts; attempt++) {
-      const wantLevel = normalizeReasoning(wanted.reasoning);
+      const wantLevel = wanted.reasoning;
       const model = await this.pickRowWithRetry('mode_model', { kind: 'model', model: wanted.model });
       if (!model.ok) {
         log.push({ step: 'model_option_missing', attempt, reason: model.reason, options: (model.options || []).slice(0, 8) });
@@ -871,16 +885,22 @@ if (!__row) {
         continue;
       }
       log.push({ step: 'model_clicked', attempt, option: model.text });
+      if (isModelOption(model.text, wanted.model)) attested = { model: model.text };
 
       // Let the picker finish re-rendering/closing, then reach the level.
       await sleep(250);
-      const level = await this.pickRowWithRetry('mode_level', { kind: 'level', level: wantLevel, submenu: 1 });
-      if (level.ok) log.push({ step: 'reasoning_clicked', attempt, option: level.text });
-      else log.push({ step: 'reasoning_option_missing', attempt, reason: level.reason, options: (level.options || []).slice(0, 4) });
+      let level = { ok: false, skipped: true };
+      if (wantLevel) {
+        level = await this.pickRowWithRetry('mode_level', { kind: 'level', level: wantLevel, submenu: 1 });
+        if (level.ok) log.push({ step: 'reasoning_clicked', attempt, option: level.text });
+        else log.push({ step: 'reasoning_option_missing', attempt, reason: level.reason, options: (level.options || []).slice(0, 4) });
+      } else {
+        log.push({ step: 'reasoning_not_applicable', attempt, model: wanted.model });
+      }
 
       await this.pressEscape();
       await this.clearPick();
-      state = await this.readModeState('mode_readback:' + attempt, wanted);
+      state = await this.readModeState('mode_readback:' + attempt, wanted, attested);
       log.push({ step: 'readback', attempt, source: state.source, label: state.label, reasons: state.match.reasons, ok: state.match.ok });
       if (state.match.ok) {
         return { attempts: attempt, mode: formatMode(state.parsed), raw: state.label, parsed: state.parsed, warnings: state.match.warnings, source: state.source, log };
@@ -888,7 +908,7 @@ if (!__row) {
     }
 
     fail(STATUS.MODEL, 'mode_not_applied', {
-      wanted: wanted.model + ' / ' + wanted.reasoning,
+      wanted: wanted.model + (wanted.reasoning ? ' / ' + wanted.reasoning : ''),
       seen: state.label,
       seen_source: state.source,
       blocker: state.facts.blocker || '',

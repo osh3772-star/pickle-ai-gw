@@ -116,6 +116,55 @@ await runSuite('integration', async (t) => {
     t.ok(!exists(join(stateDir, '.mock-last-prompt')), 'v2 level-stuck: prompt never sent');
   });
 
+  // 2e. 21차(2026-12-02): the live shape that used to end as
+  // F-MODEL mode_not_applied(model_version_unknown) — the pill paints the model
+  // NAME only ("Neon\n높음") and the menu no longer marks its rows, so the
+  // readback cannot read the version from the screen. The run clicked
+  // "심층 분석 / 4 Neon" itself, and that row is the attestation.
+  await withMock({ ui: 'v2', menuNoSelection: true }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '-p', 'pill에 버전이 없어도', '-o', out, '--timeout', '25'], { stateDir, lockDir });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'v2 no-selection: exit 0');
+    t.eq(v.status, 'ok', 'v2 no-selection: strict version still passes after the click');
+    t.contains(v.mode, '4 Neon', 'v2 no-selection: the verdict names the version the row carried');
+    t.contains(v.warnings || '', 'model_version_from_click', 'v2 no-selection: the warning says where the version came from');
+    t.eq(readIf(out), EXPECTED_MD, 'v2 no-selection: the answer is written');
+  });
+
+  // 2f. 21차(2026-12-02): `4 Hydrogen` — the model the live session still
+  // answered on. It has no 사고 수준 row, so the run pins the model alone.
+  await withMock({ ui: 'v2', model: '4 Hydrogen' }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '--model', '4-hydrogen', '-p', '수소 한 번', '-o', out, '--timeout', '25'], { stateDir, lockDir });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'hydrogen: exit 0');
+    t.eq(v.status, 'ok', 'hydrogen: status ok');
+    t.eq(v.model, '4-hydrogen', 'hydrogen: the verdict names the model');
+    t.eq(v.reasoning, '', 'hydrogen: no level is claimed');
+    t.contains(v.mode, '4 Hydrogen', 'hydrogen: the mode readback names 4 Hydrogen');
+    t.eq(v.attempts, '0', 'hydrogen: an already-pinned Hydrogen needs no reset');
+    t.eq(readIf(out), EXPECTED_MD, 'hydrogen: the answer is written');
+    // A level asked for a model that has none is not an error: it is ignored and
+    // the verdict says so, instead of F-MODEL reasoning_unknown.
+    const r2 = await runCli(['ask', '--model', '4-hydrogen', '--reasoning', 'low', '-p', '수소 낮음?', '-o', join(dir, 'b.md'), '--timeout', '25'], { stateDir, lockDir });
+    const v2 = verdict(r2.stdout);
+    t.eq(r2.code, 0, 'hydrogen+level: exit 0');
+    t.eq(v2.status, 'ok', 'hydrogen+level: still answers');
+    t.contains(v2.warnings || '', 'reasoning_ignored', 'hydrogen+level: the dropped level is named');
+  });
+
+  // 2g. asking for 4 Neon when the app sits on Hydrogen → the adapter switches
+  // the model row (no level row exists for the old one, and none is needed).
+  await withMock({ ui: 'v2', model: '4 Hydrogen' }, async ({ dir, stateDir, lockDir }) => {
+    const r = await runCli(['ask', '-p', '수소에서 네온으로', '-o', join(dir, 'a.md'), '--timeout', '25'], { stateDir, lockDir });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'hydrogen→neon: exit 0');
+    t.ok(Number(v.attempts) >= 1, 'hydrogen→neon: a reset attempt is recorded', 'attempts=' + v.attempts);
+    t.contains(v.mode, '4 Neon', 'hydrogen→neon: readback names 4 Neon');
+    t.contains(v.mode, '높음', 'hydrogen→neon: readback names 높음');
+  });
+
   // 3. mode cannot be applied → F-MODEL, and nothing is sent.
   await withMock({ model: '2.5 Pro', reasoning: '자동', modeStuck: true }, async ({ dir, stateDir, lockDir }) => {
     const out = join(dir, 'answer.md');
@@ -343,6 +392,44 @@ await runSuite('integration', async (t) => {
     t.eq(v.reason, 'app_error_text', 'card-norecover: same reason');
     t.eq(v.recovered, undefined, 'card-norecover: no retry claimed');
     t.eq(readIf(join(stateDir, '.mock-sends')), '1', 'card-norecover: one send only');
+  });
+
+  // 9j2. 21차(2026-12-02): the level ladder is exhausted and the model still
+  // draws the card → the last rung switches the MODEL to `4 Hydrogen` (live: the
+  // same question answered there while `4 Neon` failed on every level). Four
+  // turns at most, and the note carries the model that actually answered.
+  await withMock({ ui: 'v2', answers: [CARD, CARD, CARD, REAL] }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '-p', '수소로 마지막 시도', '-o', out, '--timeout', '120'], { stateDir, lockDir });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'hydrogen ladder: exit 0 after the model switch');
+    t.eq(v.status, 'ok', 'hydrogen ladder: status ok');
+    t.eq(v.model, '4-hydrogen', 'hydrogen ladder: the verdict names the model that answered');
+    t.eq(v.reasoning, '', 'hydrogen ladder: no level is claimed for Hydrogen');
+    t.eq(v.recovered, '1', 'hydrogen ladder: recovered=1');
+    t.eq(v.tries, '4', 'hydrogen ladder: card, retry, low, hydrogen');
+    t.eq(v.fallback, 'hydrogen', 'hydrogen ladder: the last rung is named');
+    t.contains(v.warnings || '', 'fallback_hydrogen_answered', 'hydrogen ladder: the warning says the switch produced the answer');
+    t.contains(v.mode, '4 Hydrogen', 'hydrogen ladder: the mode readback names 4 Hydrogen');
+    t.contains(r.stderr, '4 Hydrogen', 'hydrogen ladder: the reason is on stderr');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '4', 'hydrogen ladder: four sends, never a loop');
+    t.contains(readIf(out) || '', '커밋 실패', 'hydrogen ladder: the real answer is written');
+  });
+
+  // 9j3. even Hydrogen draws the card → stop, honestly: four turns, F-EMPTY,
+  // the requested model in `model`, and the tried ladder in the detail.
+  await withMock({ ui: 'v2', answers: [CARD] }, async ({ stateDir, lockDir }) => {
+    const r = await runCli(['ask', '-p', '수소도 실패', '--json', '--timeout', '120'], { stateDir, lockDir });
+    let j = null;
+    try { j = JSON.parse(r.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(r.code, 15, 'hydrogen-fail: exit 15');
+    t.eq(j && j.reason, 'app_error_text', 'hydrogen-fail: the reason is the card');
+    t.eq(j && j.model, '4-neon', 'hydrogen-fail: the verdict still names what was asked for');
+    t.eq(j && j.tries, 4, 'hydrogen-fail: four turns reached the page');
+    t.eq(j && j.fallback, 'hydrogen', 'hydrogen-fail: the last rung is named');
+    t.eq(j && j.detail && j.detail.fallbacks, 'low,hydrogen', 'hydrogen-fail: the ladder is in the detail');
+    t.eq(j && j.detail && j.detail.fallback_model, '4-hydrogen', 'hydrogen-fail: the tried model is in the detail');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '4', 'hydrogen-fail: four sends, never a loop');
   });
 
   // 9g. P6 fallback — a daemon whose page object cannot be watched (no cdp/

@@ -11,6 +11,7 @@ import {
   normalizeReasoning,
   formatMode,
   reasoningLabel,
+  modelSupportsReasoning,
 } from '../lib/gemini-mode.mjs';
 
 await runSuite('mode', async (t) => {
@@ -108,6 +109,48 @@ await runSuite('mode', async (t) => {
   t.eq(parseReasoningOption('심층 분석\n4 Neon\n신규'), '', 'v2 level row: a model row is not a level');
   t.ok(isReasoningOption('높음\n매우 철저함', 'high'), 'v2 option: 높음 row matches high');
   t.ok(!isReasoningOption('낮음\n속도 및 효율성', 'high'), 'v2 option: 낮음 row rejected for high');
+
+  // --- 21차(2026-12-02): `4 Hydrogen` — the model that still answered while
+  // `4 Neon` drew its error card on every level. It has no 사고 수준 row, so the
+  // run has to be able to name it and to pin it without a level.
+  const hspec = parseModelSpec('4-hydrogen');
+  t.eq([hspec.version, hspec.name, hspec.label], ['4', 'hydrogen', '4 Hydrogen'], 'hydrogen: 4-hydrogen parses to "4 Hydrogen"');
+  t.eq(parseModelSpec('hydrogen').name, 'hydrogen', 'hydrogen: versionless name parses');
+  t.eq(parseModelSpec('4 Hydrogen').version, '4', 'hydrogen: space form accepted');
+  const pillH = parseModeLabel('모드 선택 도구 열기, 현재 Hydrogen 모드 사용 중');
+  t.eq([pillH.model.name, pillH.model.version, pillH.reasoning], ['hydrogen', null, null], 'hydrogen: live pill paints the name only, no level');
+  t.ok(isModelOption('일상생활 지원\n4 Hydrogen', '4-hydrogen'), 'hydrogen: the menu row matches 4 Hydrogen');
+  t.ok(!isModelOption('일상생활 지원\n4 Hydrogen', '4-neon'), 'hydrogen: the Hydrogen row is not 4 Neon');
+  t.ok(!isModelOption('심층 분석\n4 Neon\n신규', '4-hydrogen'), 'hydrogen: the Neon row is not Hydrogen');
+  t.eq(parseModeLabel('일상생활 지원\n4 Hydrogen').model, { version: '4', name: 'hydrogen' }, 'hydrogen: menu row carries the version');
+  t.ok(!modelSupportsReasoning('4-hydrogen'), 'hydrogen: has no 사고 수준 row');
+  t.ok(modelSupportsReasoning('4-neon'), 'reasoning: Neon still has a level');
+  t.ok(modelSupportsReasoning('2.5-pro'), 'reasoning: Pro still has a level');
+  const pinnedH = modeMatches(parseModeLabel('Hydrogen'), { model: '4-hydrogen', reasoning: '', attested: { model: '일상생활 지원\n4 Hydrogen' } });
+  t.ok(pinnedH.ok, 'hydrogen: a version-less pill passes with no level when the run clicked the row');
+  t.eq(formatMode(pinnedH.parsed), '4 Hydrogen', 'hydrogen: the verdict names the model the row carried');
+
+  // --- 21차(2026-12-02): the pill lost the version (live: "모드 선택 도구 열기,
+  // 현재 Neon 모드 사용 중", menu read gave nothing, strict=1 → F-MODEL
+  // model_version_unknown even though the click was right).
+  const clicked = { model: '심층 분석\n4 Neon\n신규' };
+  const attested = modeMatches(pill2, { model: '4-neon', reasoning: 'high', attested: clicked });
+  t.ok(attested.ok, 'attest: version-less pill + the clicked 4 Neon row passes under strict');
+  t.ok(attested.warnings.includes('model_version_from_click'), 'attest: the verdict says where the version came from');
+  t.eq(attested.parsed.model.version, '4', 'attest: the effective mode carries the version');
+  t.ok(
+    !modeMatches(pill2, { model: '4-neon', reasoning: 'high', attested: { model: '일상생활 지원\n4 Hydrogen' } }).ok,
+    'attest: a row for another model attests nothing'
+  );
+  t.ok(
+    !modeMatches(pill2, { model: '4-neon', reasoning: 'high', attested: { model: 'Neon\n최신' } }).ok,
+    'attest: a version-less row attests nothing'
+  );
+  t.ok(!modeMatches(pill2, { model: '4-neon', reasoning: 'high' }).ok, 'attest: without a click the strict rule is unchanged');
+  t.ok(
+    !modeMatches(parseModeLabel('Neon\n낮음'), { model: '4-neon', reasoning: 'high', attested: clicked }).ok,
+    'attest: the version cannot hide a wrong level'
+  );
 
   // --- reasoning aliases
   t.eq(normalizeReasoning('높음'), 'high', 'reason: 높음 alias');

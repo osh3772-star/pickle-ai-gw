@@ -17,6 +17,9 @@
 //   model / reasoning: initial button state
 //   modeStuck: true        menu opens, choice does not stick
 //   reasoningStuck: true   model changes, reasoning does not
+//   menuNoSelection: true  (ui:'v2') the menu paints no `selected` mark — the
+//                          live 2026-12-02 shape where the readback can only
+//                          rely on the pill + the row the run clicked
 //   modeVisible: false     no mode button at all
 //   streamMs: number       how long an answer "streams"
 //   stopForever: true      generation never ends (→ F-TIMEOUT)
@@ -269,10 +272,14 @@ function buildBody(state) {
 
   if (state.modeVisible && sc.ui === 'v2') {
     const disp = String(state.model || '').replace(/^\s*\d+(?:\.\d+)?\s*/, '') || state.model;
+    // 21차(2026-12-02): `4 Hydrogen` has no 사고 수준, so the live pill paints the
+    // model name alone ("현재 Hydrogen 모드 사용 중"). The mock follows it so the
+    // no-level path is the one tested.
+    const lvl = /hydrogen/i.test(String(state.model || '')) ? '' : ' ' + state.reasoning;
     const btn = el(
       'button',
-      { 'aria-label': `모드 선택 도구 열기, 현재 ${disp} ${state.reasoning} 모드 사용 중`, title: 'mode' },
-      [textNode(disp + '\n' + state.reasoning)],
+      { 'aria-label': `모드 선택 도구 열기, 현재 ${disp}${lvl} 모드 사용 중`, title: 'mode' },
+      [textNode(disp + (lvl ? '\n' + state.reasoning : ''))],
       { role: 'mode' }
     );
     append(body, el('bard-mode-switcher', {}, [el('div', { class: 'pill-ui-logo-container' }, [btn])]));
@@ -328,7 +335,7 @@ function buildBody(state) {
   if (state.menu === 'models' && sc.ui === 'v2') {
     const menu = el('gem-menu', { role: 'menu' });
     for (const m of sc.modelsV2 || V2_MODELS) {
-      const on = m.model && m.model === state.model;
+      const on = !sc.menuNoSelection && m.model && m.model === state.model;
       append(menu, el('gem-menu-item', { role: 'menuitemradio', class: on ? 'selected' : '' }, [textNode(m.text)], { role: 'model-option', text: m.text, model: m.model }));
     }
     append(menu, el('gem-menu-item', { role: 'menuitem' }, [textNode('사고 수준')], { role: 'level-entry' }));
@@ -336,7 +343,7 @@ function buildBody(state) {
     // carrying the current pick — they must never be clicked.
     const sub = el('gem-menu', {});
     for (const lv of sc.levelsV2 || V2_LEVELS) {
-      const on = lv.level === state.reasoning;
+      const on = !sc.menuNoSelection && lv.level === state.reasoning;
       append(sub, el('gem-menu-item', { role: 'menuitemradio', class: on ? 'selected' : '', hidden: '' }, [textNode(' ' + lv.text.replace(/\n/g, ' '))], { role: 'reasoning-option', text: lv.text, level: lv.level }));
     }
     append(menu, sub);
