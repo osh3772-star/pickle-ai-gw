@@ -63,7 +63,10 @@ cd /workspace/ai-gw
 `-p/--prompt`, `-f/--prompt-file`(`-` = stdin), `-o/--out`,
 `--no-reuse` / `--reuse` / `--max-age 24h`, `--json`, `--stdout`,
 `--state-dir`(기본 `/workspace/pickle-ultra/.state`), `--timeout <초>`(기본 180),
-`--keep-alive`, `--new-chat`, `--lock-dir`, `--space`.
+`--keep-alive`, `--new-chat`, `--keep-chat`, `--lock-dir`, `--space`.
+
+`--keep-chat`은 **이번 실행이 만든 Gemini 대화를 지우지 않는다**(기본은 삭제 — 아래
+「실행한 대화는 지운다」). `--keep-alive`는 탭만 남기고, 대화 스레드는 기본대로 지웁니다.
 
 `-o`의 두 가지 뜻: **`.md` 파일 경로**면 답변 본문만 그 파일에 그대로 쓰고(파이프용, frontmatter 없음),
 **디렉터리**(끝 `/` 또는 실제 디렉터리)면 그 디렉터리를 볼트 루트로 보고 `notes/`·`index/`를 만듭니다.
@@ -96,6 +99,7 @@ status=F-INCOMPAT reason=daemon_contract_mismatch missing=space.acquirePage fix=
 
 `--json`은 같은 정보를 `{ok,status,provider,model,reasoning,ms,reason,out,reused,chars,turns,warnings,detail}`로 냅니다.
 `reused`가 있으면 이 답변은 **브라우저를 건드리지 않았습니다**(`turns=0`, `attempts=0`).
+`cleanup=` / `deleted=`는 그 실행이 만든 대화를 지웠는지 말합니다(성공하면 `cleanup=deleted deleted=1`).
 
 ## 답변 보관소 — 노트 볼트
 
@@ -199,6 +203,7 @@ Chrome을 띄우지 않고, 페이지가 없으면 `page` 표면만 `unverified`
 [볼트 재사용 조회 → 히트면 끝] → 락 → 데몬 연결 → checkAuth → (--new-chat)
    → ensureModelAndReasoning → submitPrompt(삽입 검증 → 전송 관찰)
    → waitForCompletion → extractMarkdown → 노트 저장 → 목차·manifest 갱신
+   → 대화 정리 (기본: 이번 실행이 만든 대화 삭제 / --keep-chat 이면 생략) → 탭 반납
 ```
 
 - **락**: 브라우저 하나에 실행 하나. 두 게이트웨이가 동시에 렌더러를 요구하면 이 컨테이너의
@@ -233,6 +238,45 @@ Chrome을 띄우지 않고, 페이지가 없으면 `page` 표면만 `unverified`
 - **추출**: 복사 버튼/클립보드 대신 DOM을 JSON 트리로 직렬화하고 노드에서 Markdown으로 변환합니다
   (제목·문단·중첩목록·코드펜스·표·인용·링크·강조). 페이지 쪽은 태그/속성/텍스트만 옮기고,
   실제 변환 규칙은 브라우저 없이 테스트됩니다.
+
+## 실행한 대화는 지운다 (기본) — `--keep-chat`
+
+**규칙(2026-12-02, 운영자 요구 그대로)**: 답변은 파일(`.md`/JSON)로 남으므로 그 실행이 만든
+Gemini **대화 스레드는 대화 목록에 남을 이유가 없습니다**. 테스트를 열 번 돌리면 목록에 열 줄이
+쌓이던 것을, `ask` 한 번이 **자기 대화를 지우고 끝나는 것**을 기본값으로 했습니다.
+
+```bash
+./bin/ai-gw ask -p "질문" -o answer.md          # 끝나면 그 대화 삭제 (기본)
+./bin/ai-gw ask -p "질문" --keep-chat           # 디버깅: 대화를 남긴다
+```
+
+**어떻게 지우나** — 앱의 UI 그대로: 사이드바의 그 대화 행 → 행의 `⋯`(`aria-label*="옵션 더보기"`)
+→ 메뉴의 `삭제` → 확인 다이얼로그의 `삭제`. 그 뒤 사이드바에서 그 행이 사라졌는지 다시 읽어
+확인합니다(`href="/app/<id>"` 재조회). 셀렉터는 `adapters/gemini.mjs`의 `GEMINI_CFG.chat*`에
+순서 목록으로 두었고, 2026-12 UI 실측으로 갱신합니다.
+
+**안전장치 — 자기가 만든 대화만 지웁니다.**
+
+- 실행 시작 시 탭이 서 있는 대화 id를 `start`로 기록하고, 이후 새로 나타난 id만 `created`에 넣습니다
+  (새 채팅, 앱 오류 카드 뒤 `새 대화` 재시도, 모델 폴백까지 — 한 실행이 만든 대화는 전부).
+- 삭제는 `created`의 id로만 합니다. **제목으로 추측해 지우지 않습니다** — 행은 `href=/app/<id>`로
+  찾고, `⋯` 버튼도 그 행의 컨테이너 안에서만 고릅니다(옆 행 버튼은 선택 불가).
+- 이전 실행이 남긴 대화에 **이어 쓴** 경우는 지우지 않습니다: `cleanup=skipped_existing`,
+  `warnings=cleanup_skipped_existing_chat`. 지우면 앞선 질문까지 함께 사라지기 때문입니다.
+- **정리에 실패해도 결과는 안 깨집니다**: 답변 파일·exit code 그대로, `warnings=cleanup_failed`와
+  stderr 한 줄(`ai-gw: 대화 정리에 실패했다 …`)만 남습니다. 성공은 조용합니다(`--quiet` 사용자 배려).
+
+**판정·JSON 필드**
+
+| 필드 | 값 |
+|---|---|
+| `cleanup=` | `deleted` · `kept`(`--keep-chat`) · `skipped_existing`(이어 쓴 대화) · `skipped_none`(만든 대화 없음) · `partial`(일부만 삭제) · `failed` |
+| `deleted=` | 지운 대화 수 |
+| `detail.cleanup` | `{state, start, created, deleted:[id], failed:[{id,reason,why}]}` |
+| `warnings=` | `cleanup_failed`, `cleanup_skipped_existing_chat` |
+
+환경 변수: `AI_GW_CHAT_STEP_MS`(메뉴·다이얼로그 사이 대기, 기본 700), `AI_GW_CHAT_DELETE_MS`
+(정리 전체 예산·행 소멸 확인 상한, 기본 20000). 둘 다 테스트에서 줄여 씁니다.
 
 ## 긴 프롬프트는 나눠 보낸다 (프롬프트 분할 가이드)
 
@@ -390,13 +434,15 @@ node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.m
 | `AI_GW_MODE_ATTEMPTS` | 3 | 모드 재설정 시도 횟수 |
 | `AI_GW_CHUNK` | 1800 | 프롬프트 삽입 청크 크기 |
 | `AI_GW_STRICT_VERSION` | 1 | `Neon`처럼 버전 없는 라벨을 불신 |
+| `AI_GW_CHAT_STEP_MS` | 700 | 대화 정리: 행 메뉴 → 삭제 → 확인 사이 대기 |
+| `AI_GW_CHAT_DELETE_MS` | 20000 | 대화 정리 전체 예산(행 소멸 확인 상한 포함) |
 
 ## 테스트
 
 ```bash
 bash tests/run-tests.sh            # 전체 (Chrome·네트워크·pickle-ultra 수정 없음)
 bash tests/run-tests.sh --list     # 스위트 목록
-bash tests/run-tests.sh --only <이름,이름>  (mode, dom2md, serialize, extract, lock, contract, args, bridge, integration, notes, compat, consent, reask, netpost)
+bash tests/run-tests.sh --only <이름,이름>  (mode, dom2md, serialize, extract, lock, contract, args, bridge, integration, notes, compat, consent, reask, netpost, chat-cleanup)
 ```
 
 구성:
@@ -406,6 +452,9 @@ bash tests/run-tests.sh --only <이름,이름>  (mode, dom2md, serialize, extrac
   어댑터가 만든 스크립트를 그대로 실행. 시나리오 파일로 `auth`, 초기 모드, `modeStuck`, `reasoningStuck`,
   `stopForever`, `sendNoop`, 스트리밍 시간을 바꿉니다.
 - `mode` — 라벨 파싱/비교/옵션 매칭 (높음·자동·2.5 Pro·버전 없는 라벨 경계)
+- `chat-cleanup` — 실행이 만든 대화의 삭제: 기본 삭제(`cleanup=deleted`), `--keep-chat`, 삭제 실패에도
+  결과 파일·exit code 유지(`cleanup_failed`), 이어 쓴 대화는 안 지움(`skipped_existing`),
+  옆 행 불침범, 오류 카드 복구로 두 개가 생긴 경우 둘 다 삭제
 - `dom2md` — Markdown 변환 규칙 (중첩목록·코드펜스·표·인용·강조·개행)
 - `serialize` — 실제 직렬화 함수 소스를 fake DOM에 실행해 왕복 확인, UI 버튼 제외 확인
 - `lock` — 경합/죽은 PID/만료 TTL/반쯤 쓰인 락/프로필 격리
