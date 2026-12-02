@@ -255,6 +255,17 @@ Gemini **대화 스레드는 대화 목록에 남을 이유가 없습니다**. �
 확인합니다(`href="/app/<id>"` 재조회). 셀렉터는 `adapters/gemini.mjs`의 `GEMINI_CFG.chat*`에
 순서 목록으로 두었고, 2026-12 UI 실측으로 갱신합니다.
 
+2026-12-02 실측(실제 계정)으로 확정한 것:
+
+- 행의 `⋯`는 **데몬 좌표 클릭으로는 열리지 않습니다** — ACK만 돌아오고 오버레이가 비어 있습니다
+  (Material 아이콘 버튼 + hover 행). 같은 버튼을 페이지 안에서 `element.click()` 하면 열립니다
+  (오버레이 0 → 6,608바이트). 그래서 이 세 단계는 `pageDismissConsent`와 같은 페이지 안 클릭을
+  쓰고, 클릭 결과가 아니라 **다음 상태(메뉴/다이얼로그/행 소멸)로 검증**합니다.
+- 행 메뉴는 `button.mat-mdc-menu-item[role="menuitem"]`이고 항목은
+  `대화 공유 / 고정 / 이름 변경 / 읽지않은 상태로 표시 / 노트북에 추가 / 삭제`,
+  확인 다이얼로그 버튼은 `취소 / 삭제`입니다. 항목을 못 찾으면 오버레이와 그 안의 짧은 라벨을
+  `detail.cleanup.failed[].seen.menu_sample`에 남깁니다 — 셀렉터가 바뀐 날 한 번의 실행으로 진단됩니다.
+
 **안전장치 — 자기가 만든 대화만 지웁니다.**
 
 - 실행 시작 시 탭이 서 있는 대화 id를 `start`로 기록하고, 이후 새로 나타난 id만 `created`에 넣습니다
@@ -272,7 +283,7 @@ Gemini **대화 스레드는 대화 목록에 남을 이유가 없습니다**. �
 |---|---|
 | `cleanup=` | `deleted` · `kept`(`--keep-chat`) · `skipped_existing`(이어 쓴 대화) · `skipped_none`(만든 대화 없음) · `partial`(일부만 삭제) · `failed` |
 | `deleted=` | 지운 대화 수 |
-| `detail.cleanup` | `{state, start, created, deleted:[id], failed:[{id,reason,why}]}` |
+| `detail.cleanup` | `{state, start, created, deleted:[id], failed:[{id,reason,why,seen}]}` |
 | `warnings=` | `cleanup_failed`, `cleanup_skipped_existing_chat` |
 
 환경 변수: `AI_GW_CHAT_STEP_MS`(메뉴·다이얼로그 사이 대기, 기본 700), `AI_GW_CHAT_DELETE_MS`

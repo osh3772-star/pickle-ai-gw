@@ -1635,11 +1635,12 @@ __aiGwEmit({ ...(__r || {}), ok: !!(__r && __r.ok) });
     const cfg = this.cfg;
     const rowArg = { id, rowSelectors: cfg.chatRow, menuSelectors: cfg.chatMenu };
     let open = await this.runInPage(pageOpenChatMenu, rowArg, 'chat_menu');
-    if (!open.ok) {
-      // The sidebar list can paint a beat after the answer (and a hover row's
-      // button can be late); one retry.
-      await sleep(this.chatStepMs);
-      open = await this.runInPage(pageOpenChatMenu, rowArg, 'chat_menu_retry');
+    // The sidebar list can paint a beat after the answer (measured cold start
+    // 2026-12-02: >2.5 s on the first acquisition), so give the row two more
+    // tries before calling it a selector problem.
+    for (let attempt = 0; !open.ok && attempt < 2; attempt++) {
+      await sleep(Math.max(400, this.chatStepMs));
+      open = await this.runInPage(pageOpenChatMenu, rowArg, 'chat_menu_retry' + (attempt ? String(attempt + 1) : ''));
     }
     if (!open.ok) fail(STATUS.JS, 'chat_menu_not_found', { id, why: open.reason || '', seen: open });
     if (this.chatStepMs > 0) await sleep(this.chatStepMs);
