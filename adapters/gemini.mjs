@@ -182,6 +182,10 @@ export const APP_ERROR_TEXTS = [
   // 20차 실측(2026-12-02 07:40): 세 번째 모양. "성공"으로 읽혔다 —
   // chars=39로 노트에 저장됐고 노트 본문이 이 카드였다.
   '요청을 처리하는 데 어려움이 있습니다',
+  // 21차 실측(2026-12-02 09:38~09:42): 네 번째 모양. 위 문구와 같은 실행에서
+  // 42~49자로 status=ok · recovered=1로 노트에 저장됐다(Q3·Q5). `^` 앵커가
+  // 문장 첫머리 "요청하신 …"에 걸려 가운데의 "오류가 발생했"을 놓쳤다.
+  '요청하신 작업을 처리하는 중에',
   'Something went wrong',
   'An error occurred',
 
@@ -200,14 +204,34 @@ export const APP_ERROR_TEXTS = [
 // 그래서 (a) 사과 문장 하나를 선택적으로 허용하고, (b) "…것 같습니다" 어미와
 // (c) "요청을 처리하는 데 어려움이" 문구를 넣습니다.
 // 길이 상한(≤160)은 그대로 둡니다 — 오류 문구를 설명하는 진짜 답은 깁니다.
-const APP_ERROR_RE = /^(?:(?:죄송합니다|죄송해요|미안합니다|죄송하지만|Sorry)[.!,。\s]*)?(?:오류가 발생했|문제가 발생했|오류가 발생한|문제가 발생한|요청을 처리하는 데 어려움이|Something went wrong|An error occurred)/i;
+const APP_ERROR_RE = /^(?:(?:죄송합니다|죄송해요|미안합니다|죄송하지만|Sorry)[.!,。\s]*)?(?:(?:요청하신\s*)?(?:작업|요청)을\s*처리하는\s*(?:중에|데)\s*(?:오류가|문제가)\s*발생했|오류가 발생했|문제가 발생했|오류가 발생한|문제가 발생한|요청을 처리하는 데 어려움이|Something went wrong|An error occurred)/i;
+
+// The card's second half: the offer that follows the failure sentence. It is
+// what lets the card be recognised even when the failure sentence is not at the
+// start of the body ("요청하신 작업을 처리하는 중에 오류가 발생했습니다.
+// 다시 시도해 주시겠어요?"). A real answer explaining an error keeps going
+// instead of ending on this offer, and the 160-char cap still applies.
+const APP_ERROR_RETRY_RE = /(?:다시\s*시도해\s*(?:주시겠어요|주세요|주십시오|보세요|보시겠어요)|도와드릴까요|다시\s*시도하시겠어요|try\s*again|please\s*try\s*again)/i;
+
+function hasErrorPhrase(text) {
+  const flat = String(text || '').replace(/\s+/g, ' ').toLowerCase();
+  return APP_ERROR_TEXTS.some((p) => flat.includes(p.toLowerCase()));
+}
 
 // '' when the body is plausible, else the reason status the caller fails with.
 export function answerSanity(markdown, prompt) {
   const body = normAnswerText(markdown);
   if (!body) return 'empty_response';
-  // A short body that is only the app's error card is not an answer.
-  if (String(markdown || '').trim().length <= 160 && APP_ERROR_RE.test(String(markdown || '').trim())) return 'app_error_text';
+  // A short body that is only the app's error card is not an answer. Two shapes
+  // count as the card (both live-measured, 2026-12-02):
+  //   (a) it opens with the failure sentence (an optional apology before it),
+  //   (b) it CONTAINS one of the failure phrases and ends on the retry/help offer
+  //       — the fourth shape puts "요청하신 작업을 처리하는 중에" in front, which
+  //       is why an anchored test alone returned it as a 43-char answer.
+  if (String(markdown || '').trim().length <= 160) {
+    const raw = String(markdown || '').trim();
+    if (APP_ERROR_RE.test(raw) || (hasErrorPhrase(raw) && APP_ERROR_RETRY_RE.test(raw))) return 'app_error_text';
+  }
   if (prompt && body === normAnswerText(prompt)) return 'prompt_echo';
   for (let i = 0; i < UI_LABELS.length; i++) {
     if (body === normAnswerText(UI_LABELS[i])) return 'ui_text_not_answer';

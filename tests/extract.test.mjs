@@ -104,6 +104,21 @@ await runSuite('extract', async (t) => {
   // status=ok · chars=39로 노트에 답처럼 저장됐다.
   t.eq(answerSanity('요청을 처리하는 데 어려움이 있습니다. 대신 다른 것을 도와드릴까요?', '질문'), 'app_error_text',
     'sanity: "요청을 처리하는 데 어려움이" card rejected (live 2026-12-02)');
+  // 21차 실측(2026-12-02 09:38~09:42) — 네 번째 모양. 문장 첫머리가 "요청하신 작업을
+  // 처리하는 중에"라 `^` 앵커가 빗나갔고, 43자짜리 카드가 status=ok · recovered=1로
+  // 노트에 두 번 저장됐다(Q3·Q5). 이제는 오류 문구 + 재시도/도움 제안으로 읽는다.
+  const CARD4 = '요청하신 작업을 처리하는 중에 오류가 발생했습니다. 다시 시도해 주시겠어요?';
+  t.eq(answerSanity(CARD4, '질문'), 'app_error_text', 'sanity: fourth card shape rejected (live 2026-12-02)');
+  t.eq(answerSanity(CARD4.replace('다시 시도해 주시겠어요?', '다시 한 번 시도해 주세요.'), '질문'), 'app_error_text',
+    'sanity: the same card with another retry wording is still the card');
+  t.eq(answerSanity('잠시 후 다시 시도해 주세요.', '질문'), '',
+    'sanity: a retry offer with no failure phrase is not the card');
+  t.eq(answerSanity('요청하신 작업을 처리하는 중에 오류가 발생했습니다.', '질문'), 'app_error_text',
+    'sanity: the bare failure sentence (no offer) is caught by the anchored rule');
+  t.eq(answerSanity('작업을 처리하는 중에 문제가 발생했습니다. 다시 시도해 주세요.', '질문'), 'app_error_text',
+    'sanity: the 요청하신-less variant is caught too');
+  t.eq(answerSanity('요청하신 작업을 처리하는 중에 오류가 발생했습니다. 문제가 계속되면 설정에서 대화를 새로 열고 같은 질문을 다시 보내 주세요. 그때는 정상적으로 답이 옵니다. 대화가 길어져 문맥이 너무 커진 경우에도 같은 증상이 나오니, 새 대화에서 질문을 다시 나누어 보내는 것이 좋습니다. 이 안내는 Gemini 웹과 모바일 앱 모두에 해당합니다.', '질문'), '',
+    'sanity: a longer explanation around the same words is still an answer (over the 160-char card cap)');
   t.eq(answerSanity('죄송합니다만 그 질문에는 제가 답할 수 없습니다.', '질문'), '',
     'sanity: an apology with no error phrase is still an answer');
   // A real answer that merely talks about the phrase is not the card: it is long,
