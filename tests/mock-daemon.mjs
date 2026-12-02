@@ -123,6 +123,22 @@ function firstLine(s) {
   return String(s || '').split('\n').map((x) => x.trim()).filter(Boolean)[0] || '';
 }
 
+// What the chat list looks like right now, for a test to read after the CLI has
+// exited: which conversation is open, which rows exist, which ids were deleted.
+function saveChats(state) {
+  try {
+    writeFileSync(join(stateDir, '.mock-chats'), JSON.stringify({
+      current: state.currentId || '',
+      ids: state.conversations.map((c) => c.id),
+      turns: state.turns,
+      sends: state.sends,
+      gen_ms: Math.max(0, Number(state.generatingUntil || 0) - Date.now()),
+      titles: state.conversations.map((c) => c.title),
+      deletions: state.deletions || [],
+    }));
+  } catch {}
+}
+
 function newPageState() {
   const p = {
     url: 'about:blank',
@@ -141,7 +157,19 @@ function newPageState() {
     sends: 0,
     netEnabled: false,
     netEvents: [],
+    // --- conversation list (2026-12-02: the run deletes the chat it made) ---
+    // A real Gemini tab gets a conversation id the moment the first prompt lands
+    // (`/app/<id>`), and the sidebar lists it. The mock does the same so the
+    // cleanup's row → ⋯ → 삭제 → confirm path is exercised for real.
+    conversations: Array.isArray(sc.conversations) ? sc.conversations.map((c) => ({ ...c })) : [],
+    currentId: sc.startId || '',
+    chatSeq: 0,
+    chatMenu: '',
+    confirmDelete: '',
+    deletions: [],
   };
+  if (sc.startUrl) p.url = String(sc.startUrl);
+  else if (sc.startId) p.url = 'https://gemini.google.com/app/' + sc.startId;
   if (sc.auth === 'login') {
     p.url = 'https://accounts.google.com/signin/v2/identifier?continue=https%3A%2F%2Fgemini.google.com%2Fapp';
     p.editorVisible = false;
@@ -150,6 +178,7 @@ function newPageState() {
     p.editorVisible = false;
     p.modeVisible = false;
   }
+  saveChats(p);
   return p;
 }
 
@@ -213,6 +242,16 @@ function sendPrompt(state) {
     return;
   }
   state.turns += 1;
+  // A prompt that lands in a blank chat mints the conversation (and its URL) —
+  // the exact moment the cleanup has to notice.
+  if (!state.currentId) {
+    state.chatSeq = Number(state.chatSeq || 0) + 1;
+    const id = 'c' + state.chatSeq;
+    state.currentId = id;
+    state.conversations.push({ id, title: firstLine(state.prompt || state.editor).slice(0, 40) || id });
+    state.url = 'https://gemini.google.com/app/' + id;
+    saveChats(state);
+  }
   // Which answer this turn shows (scenario `answers`, indexed by SEND number, so
   // a new chat followed by a second send shows answers[1] as it would live).
   if (!Array.isArray(state.turnAnswers)) state.turnAnswers = [];
@@ -252,7 +291,47 @@ function onClick(node, state) {
   }
   if (role === 'level-entry') { state.menu = 'reasoning'; return; }
   if (role === 'send') { sendPrompt(state); return; }
-  if (role === 'newchat') { state.turns = 0; state.turnAnswers = []; state.prompt = ''; state.menu = null; return; }
+  if (role === 'newchat') {
+    state.turns = 0;
+    state.turnAnswers = [];
+    state.prompt = '';
+    state.menu = null;
+    state.currentId = '';
+    state.url = 'https://gemini.google.com/app';
+    saveChats(state);
+    return;
+  }
+  // --- conversation cleanup: the row menu, its 삭제 item, the confirm dialog ---
+  if (role === 'chat-menu') {
+    state.chatMenu = node.meta.id;
+    return;
+  }
+  if (role === 'chat-delete') {
+    state.chatMenu = '';
+    state.confirmDelete = node.meta.id;
+    return;
+  }
+  if (role === 'dialog-cancel') {
+    state.confirmDelete = '';
+    return;
+  }
+  if (role === 'dialog-delete') {
+    // `deleteFails`: the app accepts the click and does nothing — the shape the
+    // cleanup must report as `cleanup_failed` without touching the answer.
+    if (sc.deleteFails) return;
+    const id = state.confirmDelete || node.meta.id;
+    state.confirmDelete = '';
+    state.conversations = state.conversations.filter((c) => c.id !== id);
+    state.deletions.push(id);
+    if (state.currentId === id) {
+      state.currentId = '';
+      state.turns = 0;
+      state.turnAnswers = [];
+      state.url = 'https://gemini.google.com/app';
+    }
+    saveChats(state);
+    return;
+  }
   if (role === 'stop') {
     // The app's own stop gesture: whatever it was painting as "generating",
     // pressing it returns the composer to idle (that is what the adapter uses
@@ -277,7 +356,7 @@ function buildBody(state) {
     const disp = String(state.model || '').replace(/^\s*\d+(?:\.\d+)?\s*/, '') || state.model;
     // 22차(2026-12-02), live: the pill paints the level only when it is not
     // 낮음 — `Neon 높음` / `Hydrogen 높음`, but plain `Neon` / `Hydrogen` at 낮음.
-    // The 21차 mock special-cased Hydrogen; the real rule is the level omission
+    // The 21차 mock special-cased Hydrogen; the real rule is the 음 omission
     // for every model, and that is what used to be misread as
     // `reasoning_unknown`.
     const lvl = state.reasoning && state.reasoning !== '낮음' ? ' ' + state.reasoning : '';
@@ -335,6 +414,50 @@ function buildBody(state) {
   // gateway's recovery opens a new conversation through it (20th loop).
   if (state.editorVisible) {
     append(body, el('a', { class: 'side-nav-sparkle-button', 'aria-label': '새 채팅' }, [textNode('새 채팅')], { role: 'newchat' }));
+  }
+
+  // The sidebar's conversation list. Rows carry the identity the cleanup uses —
+  // `a[href="/app/<id>"]` — and their own ⋯ button, exactly like the real app.
+  if (state.conversations.length) {
+    const list = el('conversations-list', {});
+    for (const c of state.conversations) {
+      const row = el('li', { class: 'conversation' });
+      append(row, el('a', { class: 'conversation-link', href: '/app/' + c.id }, [textNode(c.title)], { role: 'chat-row', id: c.id }));
+      if (!sc.deleteNoMenuButton) {
+        // A fixed label, not "<title> 옵션 더보기": the real app embeds the
+        // conversation title here, and a title carrying "중지" then matches the
+        // adapter's stop selector (`button[aria-label*="중지"]`) and looks like a
+        // generation that never ends. That collision is a real, separate finding
+        // (reported 2026-12-02); the mock keeps the stop signal unambiguous so
+        // this suite tests cleanup, not unrelated selector drift.
+        append(row, el('button', { 'aria-label': '대화 옵션 더보기' }, [textNode('⋮')], { role: 'chat-menu', id: c.id }));
+      }
+      append(list, row);
+    }
+    append(body, el('side-nav', {}, [list]));
+  }
+
+  // The row menu (⋯ → 이름 바꾸기 / 고정 / 삭제 / 공유).
+  if (state.chatMenu) {
+    const menu = el('div', { role: 'menu', class: 'cdk-overlay-pane' });
+    for (const label of ['이름 바꾸기', '고정']) {
+      append(menu, el('div', { role: 'menuitem' }, [textNode(label)], { role: 'chat-menu-item' }));
+    }
+    if (!sc.deleteEmptyMenu) {
+      append(menu, el('div', { role: 'menuitem' }, [textNode('삭제')], { role: 'chat-delete', id: state.chatMenu }));
+    }
+    append(menu, el('div', { role: 'menuitem' }, [textNode('공유')], { role: 'chat-menu-item' }));
+    append(body, menu);
+  }
+
+  // The confirm dialog the 삭제 item opens.
+  if (state.confirmDelete) {
+    const dlg = el('mat-dialog-container', { role: 'dialog', 'aria-modal': 'true' }, [
+      el('h2', {}, [textNode('대화를 삭제하시겠습니까?')]),
+      el('button', {}, [textNode('취소')], { role: 'dialog-cancel' }),
+      el('button', {}, [textNode('삭제')], { role: 'dialog-delete', id: state.confirmDelete }),
+    ]);
+    append(body, el('div', { class: 'cdk-overlay-container' }, [dlg]));
   }
 
   if (state.menu === 'models' && sc.ui === 'v2') {

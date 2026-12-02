@@ -23,6 +23,7 @@ export const FAST_ENV = {
   AI_GW_MODE_ATTEMPTS: '2',
   AI_GW_CHUNK: '200',
   AI_GW_STRICT_VERSION: '1',
+  AI_GW_CHAT_STEP_MS: '10',
 };
 
 export function tempDir(prefix = 'ai-gw-test-') {

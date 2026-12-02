@@ -35,6 +35,11 @@ const EXPECTED_MD = [
   '',
 ].join('\n');
 
+// The mock's chat list, as it stands after a run (2026-12-02 conversation cleanup).
+function chats(stateDir) {
+  try { return JSON.parse(readIf(join(stateDir, '.mock-chats')) || '{}'); } catch { return {}; }
+}
+
 async function withMock(scenario, fn) {
   const dir = tempDir('ai-gw-it-');
   const stateDir = join(dir, 'state');
@@ -536,17 +541,34 @@ await runSuite('integration', async (t) => {
     t.contains(r.stderr, 'status=ok', 'stdout: verdict on stderr');
   });
 
-  // 13. --keep-alive keeps the tab and thread; a second run reuses the document.
+  // 13. --keep-alive keeps the TAB; the THREAD lasts only with --keep-chat
+  // (2026-12-02: a run deletes the conversation it made by default, so a
+  // second keep-alive run starts on a blank chat in the same tab).
   await withMock({}, async ({ dir, stateDir, lockDir }) => {
-    const first = await runCli(['ask', '-p', '첫 질문', '--keep-alive', '--json', '-o', join(dir, '1.md'), '--timeout', '20'], { stateDir, lockDir });
-    const second = await runCli(['ask', '-p', '둘째 질문', '--keep-alive', '--json', '-o', join(dir, '2.md'), '--timeout', '20'], { stateDir, lockDir });
+    const a1 = await runCli(['ask', '-p', '첫 질문', '--keep-alive', '--keep-chat', '--json', '-o', join(dir, '1.md'), '--timeout', '20'], { stateDir, lockDir });
+    const a2 = await runCli(['ask', '-p', '둘째 질문', '--keep-alive', '--keep-chat', '--json', '-o', join(dir, '2.md'), '--timeout', '20'], { stateDir, lockDir });
+    let k1 = null, k2 = null;
+    try { k1 = JSON.parse(a1.stdout.trim().split('\n').pop()); } catch {}
+    try { k2 = JSON.parse(a2.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(k1 && k1.status, 'ok', 'keep-alive: first run ok');
+    t.eq(k2 && k2.status, 'ok', 'keep-alive: second run ok');
+    t.eq(k2 && k2.detail.reused, 1, 'keep-alive: second run reused the document');
+    t.eq(k2 && k2.turns, 2, 'keep-alive+keep-chat: second run sees two turns');
+    t.eq(k2 && k2.cleanup, 'kept', 'keep-alive+keep-chat: the thread was kept');
+  });
+
+  // 13b. --keep-alive alone: same tab, fresh thread (the default cleanup).
+  await withMock({}, async ({ dir, stateDir, lockDir }) => {
+    const b1 = await runCli(['ask', '-p', '첫 질문', '--keep-alive', '--json', '-o', join(dir, '1.md'), '--timeout', '20'], { stateDir, lockDir });
+    const b2 = await runCli(['ask', '-p', '둘째 질문', '--keep-alive', '--json', '-o', join(dir, '2.md'), '--timeout', '20'], { stateDir, lockDir });
     let j1 = null, j2 = null;
-    try { j1 = JSON.parse(first.stdout.trim().split('\n').pop()); } catch {}
-    try { j2 = JSON.parse(second.stdout.trim().split('\n').pop()); } catch {}
-    t.eq(j1 && j1.status, 'ok', 'keep-alive: first run ok');
-    t.eq(j2 && j2.status, 'ok', 'keep-alive: second run ok');
-    t.eq(j2 && j2.detail.reused, 1, 'keep-alive: second run reused the document');
-    t.eq(j2 && j2.turns, 2, 'keep-alive: second run sees two turns');
+    try { j1 = JSON.parse(b1.stdout.trim().split('\n').pop()); } catch {}
+    try { j2 = JSON.parse(b2.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(j1 && j1.cleanup, 'deleted', 'keep-alive: the first run deleted its chat');
+    t.eq(j1 && j1.deleted, 1, 'keep-alive: one chat deleted');
+    t.eq(j2 && j2.detail && j2.detail.reused, 1, 'keep-alive: the tab was still reused');
+    t.eq(j2 && j2.turns, 1, 'keep-alive: the second run starts a blank chat');
+    t.eq(chats(stateDir).ids, [], 'keep-alive: no rows piled up in the list');
   });
 
   // 14. without --keep-alive the tab is closed (a fresh run starts clean).
