@@ -316,6 +316,231 @@ export function selectEditorContents(arg) {
   return { ok: false, reason: 'selection_unavailable' };
 }
 
+// ------------------------------------------------------- conversation cleanup
+// Page-side half of "delete the conversation this run made". Node decides WHICH
+// conversation (the id it watched appear); these functions only find the row for
+// that exact id and tag the one control the next step needs.
+//
+// Why href and not a title: the caller's safety rule is "never delete by guessed
+// title", so the anchor's own href (`/app/<id>`) is the only identity used here.
+// A row whose href cannot be read is not a candidate, and a menu button is only
+// accepted when it belongs to the same row (walking up to the nearest anchor).
+//
+// Each function carries its own copy of the three small helpers: a page function
+// is serialised with Function.prototype.toString(), so it cannot close over
+// anything defined here.
+
+// 1. Tag the ⋯ button of the row whose href is /app/<arg.id>.
+export function pageTagChatMenu(arg) {
+  const a = arg || {};
+  const id = String(a.id || '');
+  const sels = a.rowSelectors || [];
+  const menuSels = a.menuSelectors || [];
+  const marker = a.marker || 'data-ai-gw-pick';
+  const up = (e) => (e && (e.parentElement || e.parentNode)) || null;
+  const idOf = (h) => {
+    const m = String(h == null ? '' : h).match(/\/app\/([A-Za-z0-9_-]+)/);
+    return m ? m[1] : '';
+  };
+  const vis = (e) => {
+    if (!e) return false;
+    try {
+      if (e.hasAttribute && e.hasAttribute('hidden')) return false;
+      if (typeof e.getBoundingClientRect !== 'function') return true;
+      const r = e.getBoundingClientRect();
+      return !(r && (r.width === 0 || r.height === 0));
+    } catch (err) { return true; }
+  };
+  const txt = (e) => String((e && (e.innerText != null ? e.innerText : e.textContent)) || '').replace(/\s+/g, ' ').trim();
+  // Which row is this element in? The nearest ancestor anchor that carries an
+  // /app/<id> href — that, not document order, says whose menu button it is.
+  const rowIdOf = (e) => {
+    let c = e;
+    for (let i = 0; i < 8 && c; i++) {
+      if (c.nodeType === 1 && c.getAttribute) {
+        const v = idOf(c.getAttribute('href'));
+        if (v) return v;
+      }
+      c = up(c);
+    }
+    return '';
+  };
+  let row = null;
+  let rows = 0;
+  for (let i = 0; i < sels.length; i++) {
+    let l = null;
+    try { l = document.querySelectorAll(sels[i]); } catch (err) { l = null; }
+    if (!l || !l.length) continue;
+    for (let k = 0; k < l.length; k++) {
+      const h = l[k].getAttribute ? l[k].getAttribute('href') : '';
+      const hid = idOf(h);
+      if (hid) rows += 1;
+      if (!row && hid === id) row = l[k];
+    }
+  }
+  if (!row) return { ok: false, reason: 'row_not_found', id: id, rows: rows };
+  // The row's own container: walk up a few levels and take the first level that
+  // holds THIS conversation and nothing else (`li > a + ⋯` in the measured UI).
+  // "Only this id" is what keeps the button of a neighbouring row out: a
+  // container with two conversations is too high to tell whose button is whose.
+  const idsIn = (c) => {
+    const out = [];
+    for (let i = 0; i < sels.length; i++) {
+      let l = null;
+      try { l = c.querySelectorAll(sels[i]); } catch (err) { l = null; }
+      if (!l) continue;
+      for (let k = 0; k < l.length; k++) {
+        const v = idOf(l[k].getAttribute ? l[k].getAttribute('href') : '');
+        if (v && out.indexOf(v) < 0) out.push(v);
+      }
+    }
+    return out;
+  };
+  const firstMenuIn = (c) => {
+    for (let i = 0; i < menuSels.length; i++) {
+      let l = null;
+      try { l = c.querySelectorAll(menuSels[i]); } catch (err) { l = null; }
+      if (!l || !l.length) continue;
+      for (let k = 0; k < l.length; k++) if (vis(l[k])) return l[k];
+    }
+    return null;
+  };
+  let target = null;
+  let c = row;
+  for (let depth = 0; depth < 4 && !target; depth++) {
+    c = up(c);
+    if (!c || c.nodeType !== 1) break;
+    const ids = idsIn(c);
+    if (ids.length !== 1 || ids[0] !== id) continue;
+    target = firstMenuIn(c);
+  }
+  // Shape the ancestor walk cannot see: the ⋯ lives inside the row's own anchor.
+  // Then the nearest-anchor rule answers, and it is still the exact id.
+  if (!target) {
+    for (let i = 0; i < menuSels.length && !target; i++) {
+      let l = null;
+      try { l = document.querySelectorAll(menuSels[i]); } catch (err) { l = null; }
+      if (!l || !l.length) continue;
+      for (let k = 0; k < l.length; k++) {
+        if (rowIdOf(l[k]) !== id || !vis(l[k])) continue;
+        target = l[k];
+        break;
+      }
+    }
+  }
+  if (!target) return { ok: false, reason: 'menu_button_not_found', id: id, rows: rows, row_text: txt(row).slice(0, 80) };
+  if (target.setAttribute) target.setAttribute(marker, '1');
+  return { ok: true, selector: '[' + marker + '="1"]', id: id, rows: rows, text: txt(target).slice(0, 80), row_text: txt(row).slice(0, 80) };
+}
+
+// 2. Tag the menu's own delete item (exact label after trimming) inside the
+// open menu. The label list is the caller's, so a menu whose wording changed
+// fails loudly here instead of clicking a neighbour.
+export function pageTagChatDeleteItem(arg) {
+  const a = arg || {};
+  const sels = a.menuSelectors || [];
+  const marker = a.marker || 'data-ai-gw-pick';
+  const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').replace(/[…\.]+$/, '').trim().toLowerCase();
+  const labels = (a.labels || []).map((s) => norm(s));
+  const vis = (e) => {
+    if (!e) return false;
+    try {
+      if (e.hasAttribute && e.hasAttribute('hidden')) return false;
+      if (typeof e.getBoundingClientRect !== 'function') return true;
+      const r = e.getBoundingClientRect();
+      return !(r && (r.width === 0 || r.height === 0));
+    } catch (err) { return true; }
+  };
+  const txt = (e) => String((e && (e.innerText != null ? e.innerText : e.textContent)) || '');
+  const cands = [];
+  for (let i = 0; i < sels.length; i++) {
+    let l = null;
+    try { l = document.querySelectorAll(sels[i]); } catch (err) { l = null; }
+    if (!l) continue;
+    for (let k = 0; k < l.length; k++) if (l[k] && cands.indexOf(l[k]) < 0) cands.push(l[k]);
+  }
+  const seen = [];
+  let target = null;
+  for (let i = 0; i < cands.length; i++) {
+    const t = norm(txt(cands[i]));
+    seen.push(t.slice(0, 30));
+    if (!target && vis(cands[i]) && labels.indexOf(t) >= 0) target = cands[i];
+  }
+  if (!target) return { ok: false, reason: 'delete_item_not_found', items: seen.slice(0, 12) };
+  if (target.setAttribute) target.setAttribute(marker, '1');
+  return { ok: true, selector: '[' + marker + '="1"]', text: norm(txt(target)).slice(0, 40), items: seen.slice(0, 12) };
+}
+
+// 3. Tag the confirm button inside the delete dialog that the item opened.
+// Only a button INSIDE a visible dialog counts, so the sidebar's own menu (which
+// may still be in the DOM) can never be pressed twice.
+export function pageTagChatConfirm(arg) {
+  const a = arg || {};
+  const dialogSels = a.dialogSelectors || [];
+  const buttonSels = a.buttonSelectors || ['button', '[role="button"]'];
+  const marker = a.marker || 'data-ai-gw-pick';
+  const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase();
+  const labels = (a.labels || []).map((s) => norm(s));
+  const vis = (e) => {
+    if (!e) return false;
+    try {
+      if (e.hasAttribute && e.hasAttribute('hidden')) return false;
+      if (typeof e.getBoundingClientRect !== 'function') return true;
+      const r = e.getBoundingClientRect();
+      return !(r && (r.width === 0 || r.height === 0));
+    } catch (err) { return true; }
+  };
+  const txt = (e) => String((e && (e.innerText != null ? e.innerText : e.textContent)) || '').replace(/\s+/g, ' ').trim();
+  let dialog = null;
+  for (let i = 0; i < dialogSels.length && !dialog; i++) {
+    let l = null;
+    try { l = document.querySelectorAll(dialogSels[i]); } catch (err) { l = null; }
+    if (!l) continue;
+    for (let k = 0; k < l.length; k++) if (vis(l[k])) { dialog = l[k]; break; }
+  }
+  if (!dialog) return { ok: false, reason: 'dialog_not_found' };
+  const cands = [];
+  for (let i = 0; i < buttonSels.length; i++) {
+    let l = null;
+    try { l = dialog.querySelectorAll(buttonSels[i]); } catch (err) { l = null; }
+    if (!l) continue;
+    for (let k = 0; k < l.length; k++) if (l[k] && cands.indexOf(l[k]) < 0) cands.push(l[k]);
+  }
+  const seen = [];
+  let target = null;
+  for (let i = 0; i < cands.length; i++) {
+    const t = norm(txt(cands[i]));
+    seen.push(t.slice(0, 30));
+    if (!target && vis(cands[i]) && labels.indexOf(t) >= 0) target = cands[i];
+  }
+  if (!target) return { ok: false, reason: 'confirm_button_not_found', buttons: seen.slice(0, 8), dialog: txt(dialog).slice(0, 120) };
+  if (target.setAttribute) target.setAttribute(marker, '1');
+  return { ok: true, selector: '[' + marker + '="1"]', text: norm(txt(target)).slice(0, 40), buttons: seen.slice(0, 8), dialog: txt(dialog).slice(0, 120) };
+}
+
+// 4. Did it go? The row's href must be gone from the sidebar AND the page must
+// no longer be sitting on that conversation.
+export function pageChatGone(arg) {
+  const a = arg || {};
+  const id = String(a.id || '');
+  const sels = a.rowSelectors || ['a[href^="/app/"]'];
+  const idOf = (h) => {
+    const m = String(h == null ? '' : h).match(/\/app\/([A-Za-z0-9_-]+)/);
+    return m ? m[1] : '';
+  };
+  let rows = 0;
+  for (let i = 0; i < sels.length; i++) {
+    let l = null;
+    try { l = document.querySelectorAll(sels[i]); } catch (err) { l = null; }
+    if (!l) continue;
+    for (let k = 0; k < l.length; k++) if (idOf(l[k].getAttribute ? l[k].getAttribute('href') : '') === id) rows += 1;
+  }
+  const href = String((typeof location !== 'undefined' && location.href) || '');
+  const hrefId = idOf(href);
+  return { ok: true, gone: rows === 0 && hrefId !== id, rows: rows, href_id: hrefId, url: href };
+}
+
+
 // The consent/notice banner that can cover the composer and the mode pill
 // (2026-11-30, measured: section.gem-banner-container < gem-banner <
 // condensed-tos-disclaimer, with a [확인] button). It is not a selector problem:

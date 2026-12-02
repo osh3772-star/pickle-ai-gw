@@ -34,7 +34,18 @@ import {
 } from '../lib/gemini-mode.mjs';
 import { treeToMarkdown, serializeResponse, DEFAULT_SKIP_CLASSES, DEFAULT_SKIP_LABELS, DEFAULT_SKIP_TAGS } from '../lib/dom2md.mjs';
 import { GEN_POST_RE, GEN_RPCIDS, MAX_RPCS, rpcIdOf, classifyGenerationPost, countGenerationPosts, netSummary, promptDropped, STALE_STOP_NOTE } from '../lib/netpost.mjs';
-import { pageProbe, pageReasoningLevel, pageIsModelOption, findAndTag, tagIndexedOption, clearMarker, selectEditorContents, pageDismissConsent } from './gemini-page.mjs';
+import {
+  pageProbe, pageReasoningLevel, pageIsModelOption, findAndTag, tagIndexedOption, clearMarker, selectEditorContents, pageDismissConsent,
+  pageTagChatMenu, pageTagChatDeleteItem, pageTagChatConfirm, pageChatGone,
+} from './gemini-page.mjs';
+
+// Conversation id from a Gemini URL (`https://gemini.google.com/app/<id>`).
+// '' means "a blank new chat" — no conversation exists yet, which is exactly
+// what the cleanup's safety rule needs to tell apart from "an existing chat".
+export function chatIdOf(url) {
+  const m = String(url == null ? '' : url).match(/\/app\/([A-Za-z0-9_-]+)/);
+  return m ? m[1] : '';
+}
 
 export const GEMINI_CFG = {
   modeButton: [
@@ -128,6 +139,32 @@ export const GEMINI_CFG = {
     'model-response',
   ],
   marker: 'data-ai-gw-pick',
+  // --- conversation cleanup (the run deletes the chat it made) -------------
+  // The sidebar's conversation rows. `a[href^="/app/"]` is the identity all of
+  // them share (href = /app/<conversation id>); the container anchors are kept
+  // for an older layout where the row itself is a list item wrapping the link.
+  chatRow: [
+    'conversations-list a[href^="/app/"]',
+    'side-nav a[href^="/app/"]',
+    'a[href^="/app/"]',
+    'bard-sidenav a[href*="/app/"]',
+  ],
+  // The ⋯ button of one row. Measured label shape (2026-11 UI): "<title> 옵션
+  // 더보기". A row menu is matched only inside the row's own container, so the
+  // same wording elsewhere on the page cannot be mistaken for it.
+  chatMenu: [
+    'button[aria-label*="옵션 더보기"]',
+    'button[aria-label*="옵션"]',
+    'button[aria-label*="more options" i]',
+    '[role="button"][aria-label*="옵션 더보기"]',
+    'button[aria-label*="more" i]',
+  ],
+  chatMenuItems: ['[role="menuitem"]', 'gem-menu-item', 'button[role="menuitem"]', 'mat-menu-item'],
+  // Exact labels (trimmed, case-folded). "삭제" is the row action; the dialog's
+  // confirm button carries the same word.
+  chatDeleteLabels: ['삭제', '삭제하기', 'Delete'],
+  chatDialog: ['mat-dialog-container', '[role="dialog"]', '.cdk-dialog-container', '.mat-mdc-dialog-container', 'gem-dialog'],
+  chatDialogButtons: ['button', '[role="button"]'],
 };
 
 function num(envName, dflt) {
@@ -340,6 +377,16 @@ export class GeminiAdapter extends ProviderAdapter {
     // How long a send may leave the page completely unchanged before it is
     // called dropped (20s; 8s..20s of the completion budget, whichever is less).
     this.dropMs = Math.max(6000, Math.min(20000, num('AI_GW_DROP_MS', 20000)));
+    // Conversation cleanup (2026-12-02): the run deletes the conversation it
+    // made, so a test that asks ten questions does not leave ten rows in the
+    // user's chat list — the answer is already a file on disk.
+    // `start` is the id the page sat on before the first prompt; `created` holds
+    // the ids that showed up during this run. Only `created` is ever deleted: a
+    // conversation the run merely continued belongs to an earlier run (or to the
+    // user) and is left alone.
+    this.chats = { started: false, start: '', created: [] };
+    this.chatStepMs = num('AI_GW_CHAT_STEP_MS', 700);
+    this.chatDeleteMs = Math.max(4000, num('AI_GW_CHAT_DELETE_MS', 20000));
   }
 
   // ---------------------------------------------------------------- page ops
@@ -1510,6 +1557,159 @@ __aiGwEmit({ ok: true, found: !!__r.found, selector: __r.selector || '', url: __
   }
 
   // --------------------------------------------------------------- lifecycle
+  // ---------------------------------------------------------------- lifecycle
+  // Record the conversation the page is showing. Called at the start of the run
+  // (that id becomes the "existing" one) and again after a send / after the
+  // answer settled (a new id is a conversation THIS run created).
+  noteChatUrl(url) {
+    const id = chatIdOf(url);
+    if (!this.chats.started) {
+      this.chats.started = true;
+      this.chats.start = id;
+      return id;
+    }
+    if (id && id !== this.chats.start && this.chats.created.indexOf(id) < 0) this.chats.created.push(id);
+    return id;
+  }
+
+  // A failure here is never the run's failure: the id is bookkeeping, and a miss
+  // only means the cleanup has nothing to delete (or nothing it can prove it made).
+  async trackChat(phaseName = 'chat_track') {
+    // `location` is a page global, not a script-scope one: the id has to be read
+    // through the page, exactly like pageProbe reads it.
+    const body = `
+const __r = await __page.evaluate(() => String((typeof location !== 'undefined' && location.href) || ''));
+__aiGwEmit({ ok: true, url: String(__r || '') });
+`;
+    try {
+      const r = await this.phase(phaseName, body, {
+        timeoutMs: Math.min(8000, Math.max(2000, this.ctx.deadline - Date.now())),
+      });
+      const id = this.noteChatUrl(r.url);
+      this.ctx.log({ level: 'debug', msg: 'chat_track', phase: phaseName, url: r.url, id: id || '', created: this.chats.created.join(',') });
+      return id;
+    } catch (e) {
+      this.ctx.log({ level: 'debug', msg: 'chat_track_failed', phase: phaseName, error: String((e && e.message) || e).slice(0, 200) });
+      return null;
+    }
+  }
+
+  // Tag an element with a page function and click it with the same guard the
+  // rest of this adapter uses (exact target already resolved, so a painting
+  // artifact on the way is forced through and reported, never silently).
+  async tagClickWith(fn, arg, phaseName, timeoutMs) {
+    const body = `
+const __tag = ${fn.toString()};
+const __clear = ${clearMarker.toString()};
+const __arg = ${JSON.stringify({ ...arg, marker: this.cfg.marker })};
+await __page.evaluate(__clear, { marker: __arg.marker });
+const __r = await __page.evaluate(__tag, __arg);
+if (!__r || !__r.ok) { __aiGwEmit({ ok: false, reason: (__r && __r.reason) || 'not_found', detail: __r || null }); }
+else {
+  try {
+    let __forced = '';
+    let __c = null;
+    try { __c = await __page.click(__r.selector); }
+    catch (e) {
+      const __m = String((e && e.message) || e);
+      if (!/click_blocked|not_visible|no_box/.test(__m)) throw e;
+      __forced = __m.slice(0, 120);
+      __c = await __page.click(__r.selector, { force: true });
+    }
+    __aiGwEmit({ ok: true, selector: __r.selector, text: __r.text || '', detail: __r, clicked: (__c && __c.clicked) || '', forced: __forced });
+  } catch (e) {
+    __aiGwEmit({ ok: false, reason: 'click_failed', error: String((e && e.message) || e).slice(0, 300) });
+  }
+}
+`;
+    return this.phase(phaseName, body, { timeoutMs: timeoutMs || Math.min(12000, Math.max(2000, this.ctx.deadline - Date.now())) });
+  }
+
+  // Delete one conversation through the web UI: row ⋯ → 삭제 → confirm dialog,
+  // then read the page back and require the row to be gone.
+  //
+  // Every step reports what it saw (`detail`), so a selector drift is a one-line
+  // diagnosis rather than a mystery. A step that does not land throws a
+  // ContractError with the reason the caller records as `cleanup_failed`.
+  async deleteChat(id) {
+    const cfg = this.cfg;
+    const rowArg = { id, rowSelectors: cfg.chatRow, menuSelectors: cfg.chatMenu };
+    let open = await this.tagClickWith(pageTagChatMenu, rowArg, 'chat_menu');
+    if (!open.ok) {
+      // The sidebar list can paint a beat after the answer; one retry.
+      await sleep(this.chatStepMs);
+      open = await this.tagClickWith(pageTagChatMenu, rowArg, 'chat_menu_retry');
+    }
+    if (!open.ok) fail(STATUS.JS, 'chat_menu_not_found', { id, why: open.reason || '', seen: open.detail || null });
+    if (this.chatStepMs > 0) await sleep(this.chatStepMs);
+
+    let item = await this.tagClickWith(pageTagChatDeleteItem, {
+      menuSelectors: cfg.chatMenuItems,
+      labels: cfg.chatDeleteLabels,
+    }, 'chat_delete_item');
+    if (!item.ok) fail(STATUS.JS, 'chat_delete_item_not_found', { id, why: item.reason || '', seen: item.detail || null });
+    if (this.chatStepMs > 0) await sleep(this.chatStepMs);
+
+    let confirm = await this.tagClickWith(pageTagChatConfirm, {
+      dialogSelectors: cfg.chatDialog,
+      buttonSelectors: cfg.chatDialogButtons,
+      labels: cfg.chatDeleteLabels,
+    }, 'chat_confirm');
+    if (!confirm.ok) fail(STATUS.JS, 'chat_confirm_not_found', { id, why: confirm.reason || '', seen: confirm.detail || null });
+
+    // The app answers the confirm with an async delete; poll briefly for the row
+    // to disappear rather than declaring success on the click alone.
+    const body = `
+const __gone = ${pageChatGone.toString()};
+const __cfg = ${this.cfgJson({ rowSelectors: cfg.chatRow })};
+const __out = await __page.evaluate(__gone, { id: ${JSON.stringify(id)}, rowSelectors: __cfg.rowSelectors });
+__aiGwEmit({ ok: true, gone: !!__out.gone, rows: __out.rows, href_id: __out.href_id, url: __out.url });
+`;
+    const started = Date.now();
+    let last = null;
+    while (Date.now() - started < Math.min(6000, this.chatDeleteMs)) {
+      last = await this.phase('chat_verify', body, { timeoutMs: Math.min(8000, Math.max(2000, this.ctx.deadline - Date.now())) });
+      if (last.gone) return { id, verified: true, ms: Date.now() - started, href: last.url || '' };
+      await sleep(Math.min(400, this.chatStepMs || 400));
+    }
+    fail(STATUS.JS, 'chat_still_present', { id, rows: last && last.rows, href_id: last && last.href_id, url: last && last.url, waited_ms: Date.now() - started });
+  }
+
+  // The cleanup step the CLI runs at the end of `ask` (unless --keep-chat).
+  // Never throws: the run's result is already written, and losing it because a
+  // menu moved would be a worse outcome than one stale row.
+  async cleanupChats({ keep = false } = {}) {
+    const out = { state: '', start: this.chats.start || '', created: this.chats.created.slice(), deleted: [], failed: [] };
+    if (keep) { out.state = 'kept'; return out; }
+    if (!out.created.length) { out.state = out.start ? 'skipped_existing' : 'skipped_none'; return out; }
+    // The run's own deadline has usually expired by now (the last phase was the
+    // answer); give the cleanup its own small budget, then hand the old one back.
+    const savedDeadline = this.ctx.deadline;
+    this.ctx.deadline = Date.now() + this.chatDeleteMs;
+    try {
+      for (const id of out.created) {
+        try {
+          const r = await this.deleteChat(id);
+          out.deleted.push({ id, ms: r.ms });
+        } catch (e) {
+          out.failed.push({
+            id,
+            reason: (e && e.reason) || 'cleanup_failed',
+            status: (e && e.status) || '',
+            why: (e && e.detail && e.detail.why) || '',
+            seen: (e && e.detail && e.detail.seen) || null,
+            detail: (e && e.detail) || {},
+          });
+          this.ctx.log({ level: 'warn', msg: 'cleanup_failed', id, reason: (e && e.reason) || 'cleanup_failed', error: String((e && e.message) || e).slice(0, 200) });
+        }
+      }
+    } finally {
+      this.ctx.deadline = savedDeadline;
+    }
+    out.state = out.failed.length ? (out.deleted.length ? 'partial' : 'failed') : 'deleted';
+    return out;
+  }
+
   async startNewChat() {
     const r = await this.findTagClick(this.cfg.newChat, ' new_chat'.trim());
     if (!r.ok) return { ok: false, reason: r.reason || 'not_found' };
