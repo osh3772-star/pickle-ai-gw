@@ -306,8 +306,8 @@ await runSuite('integration', async (t) => {
     t.eq(readIf(out), EXPECTED_MD, 'dropped: the answer is extracted and written');
   });
 
-  // 9c. it stays dropped → one retry, then F-TIMEOUT with `dropped:1` in the JSON.
-  // The retry must not become a loop: exactly two sends on the user's account.
+  // 9c. it stays dropped → one retry, then F-TIMEOUT through the whole ladder.
+  // The retry must not become a loop: four sends at most on the user's account.
   await withMock({ dropSend: true }, async ({ dir, stateDir, lockDir }) => {
     const r = await runCli(
       ['ask', '-p', '계속 버려지는 질문', '--json', '--timeout', '60'],
@@ -318,8 +318,13 @@ await runSuite('integration', async (t) => {
     t.eq(r.code, 12, 'dropped-twice: exit 12');
     t.eq(j && j.status, 'F-TIMEOUT', 'dropped-twice: F-TIMEOUT');
     t.eq(j && j.reason, 'response_timeout', 'dropped-twice: reason is the timeout vocabulary');
-    t.eq(readIf(join(stateDir, '.mock-sends')), '2', 'dropped-twice: one re-send, not a loop');
-    t.eq(j && j.detail && j.detail.dropped, 1, 'dropped-twice: the JSON says the send was dropped');
+    // 25차: a dead rung no longer ends the run — the ladder tries the next mode
+    // before giving up, so the send count can reach the documented ceiling rather
+    // than the re-send alone. What must hold: bounded (no loop), and the run still
+    // ends F-TIMEOUT honestly.
+    const sends = Number(readIf(join(stateDir, '.mock-sends')));
+    t.ok(sends >= 2 && sends <= 4, 'dropped-twice: bounded — the re-send and at most the ladder', 'sends=' + sends);
+    t.ok(!!(j && j.tries >= 2), 'dropped-twice: the tally counts the turns that reached the page');
     t.eq(j && j.detail && j.detail.turns, 0, 'dropped-twice: no turn was ever created');
     t.eq(j && j.detail && j.detail.stop_seen, false, 'dropped-twice: no stop button seen either');
   });
@@ -384,12 +389,77 @@ await runSuite('integration', async (t) => {
     t.eq(readIf(join(stateDir, '.mock-sends')), '1', 'slow-real: one send only');
   });
 
+  // 9g. 25차(2026-12-05 실측): a mode that paints NOTHING (no turn, no response,
+  // no stop) while its generation POST is on the wire is dead — the wait ends at
+  // the stall window instead of the run's whole cap, and the ladder moves on. One
+  // dead rung, then the next one answers: the run succeeds and says so.
+  await withMock({ stallFirst: true }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(
+      ['ask', '-p', '죽은 모드 다음에 답', '-o', out, '--timeout', '90'],
+      { stateDir, lockDir, env: { AI_GW_COMPLETION_MS: '20000' } },
+    );
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'stall: exit 0 after the ladder moved on');
+    t.eq(v.status, 'ok', 'stall: status ok');
+    t.eq(v.tries, '2', 'stall: two turns (the dead rung, then the answer)');
+    t.eq(v.fallback, 'low', 'stall: the level fallback is the rung that answered');
+    t.eq(v.recovered, '1', 'stall: recovered=1');
+    t.contains(v.warnings || '', 'no_content_retry', 'stall: the notes name the empty rung');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '2', 'stall: two sends');
+    t.eq(readIf(out), EXPECTED_MD, 'stall: the answer is extracted and written');
+    t.ok(!/F-TIMEOUT|F-EMPTY/.test(v.status || ''), 'stall: the dead rung did not fail the run');
+  });
+
+  // 9g2. 25차, the exact live shape that failed: `4 Neon` dead on every rung (here
+  // with a stall instead of a card), so the last rung switches the MODEL. What
+  // this pins is the arithmetic: with a 120 s budget the run still REACHES
+  // `4 Hydrogen` (before the fix the early rungs spent the budget and the switch
+  // was refused), and it stops there — four turns, no loop.
+  await withMock({ ui: 'v2', stallNoStop: true, answers: [{ t: 'p', c: [{ t: '#text', v: '요청을 처리하는 데 어려움이 있습니다. 대신 다른 것을 도와드릴까요?' }] }, { t: 'p', c: [{ t: '#text', v: '요청을 처리하는 데 어려움이 있습니다. 대신 다른 것을 도와드릴까요?' }] }, { t: 'p', c: [{ t: '#text', v: '요청을 처리하는 데 어려움이 있습니다. 대신 다른 것을 도와드릴까요?' }] }, { t: 'p', c: [{ t: '#text', v: '요청을 처리하는 데 어려움이 있습니다. 대신 다른 것을 도와드릴까요?' }] }] }, async ({ stateDir, lockDir }) => {
+    const r = await runCli(
+      ['ask', '-p', '죽은 모드 사다리', '--json', '--timeout', '120'],
+      { stateDir, lockDir, env: { AI_GW_COMPLETION_MS: '20000' } },
+    );
+    let j = null;
+    try { j = JSON.parse(r.stdout.trim().split('\n').pop()); } catch {}
+    t.eq(r.code, 12, 'ladder-budget: exit 12 (nothing answered)');
+    t.eq(j && j.status, 'F-TIMEOUT', 'ladder-budget: F-TIMEOUT');
+    // The no-answer shape climbs three rungs (the dead one, 낮음, then the model
+    // switch) — live it is card→retry→low→hydrogen, four. What matters here is
+    // that the LAST rung ran at all, with a planned cap of its own.
+    t.eq(j && j.tries, 3, 'ladder-budget: the dead rung, the level fallback and the model switch');
+    t.eq(j && j.fallback, 'hydrogen', 'ladder-budget: the model switch was actually reached');
+    t.eq(j && j.detail && j.detail.fallback_model, '4-hydrogen', 'ladder-budget: the JSON names the model tried');
+    t.ok(Array.isArray(j && j.detail && j.detail.rung_caps) && j.detail.rung_caps.length === 2, 'ladder-budget: the planned rung caps are in the JSON');
+    t.ok(j && j.detail && j.detail.rung_caps.every((c) => c.cap_ms > 0), 'ladder-budget: every planned cap is a real budget');
+    t.eq(readIf(join(stateDir, '.mock-sends')), '3', 'ladder-budget: three sends, never a loop');
+  });
+
   // 9h. 20차(2026-12-02): Gemini answers with its OWN failure card where the
   // answer would be. Live, that card is painted by the server's empty generation
   // and every later send in the same conversation gets it again. One retry, in a
   // fresh chat, and the verdict says which happened (`recovered=1 tries=2`).
   const CARD = { t: 'p', c: [{ t: '#text', v: '죄송합니다. 문제가 발생했습니다. 요청을 다시 시도해 주세요.' }] };
   const REAL = { t: 'p', c: [{ t: '#text', v: '커밋 실패' }] };
+  // 9g3. 25차 실측(2026-12-05): the app takes the MODEL row and ignores the 사고 수준
+  // row (live pill: `Hydrogen 높음`, reasons `reasoning_level`, three attempts).
+  // The rung still runs — on the level the app kept — and says so, instead of
+  // failing with the model it needed already on screen.
+  await withMock({ ui: 'v2', reasoningStuck: true, answers: [CARD, CARD, CARD, REAL] }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '-p', '수준 행이 안 먹어도', '-o', out, '--timeout', '120'], { stateDir, lockDir });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'stuck-level: exit 0 (the model switch answered)');
+    t.eq(v.model, '4-hydrogen', 'stuck-level: the model that answered is named');
+    t.eq(v.reasoning, 'high', 'stuck-level: the level is the one the app kept, not the one we asked for');
+    t.eq(v.fallback, 'hydrogen', 'stuck-level: the model switch is named');
+    t.eq(v.tries, '4', 'stuck-level: four turns');
+    t.contains(v.warnings || '', 'reasoning_not_applied', 'stuck-level: the mismatch is a warning, never silent');
+    t.contains(r.stderr, '사고 수준 행이 먹지 않았다', 'stuck-level: the reason is on stderr');
+    t.contains(readIf(out) || '', '커밋 실패', 'stuck-level: the real answer is written');
+  });
+
   await withMock({ answers: [CARD, REAL] }, async ({ dir, stateDir, lockDir }) => {
     const out = join(dir, 'answer.md');
     const r = await runCli(['ask', '-p', '오류 카드 뒤 재시도', '-o', out, '--timeout', '90'], { stateDir, lockDir });

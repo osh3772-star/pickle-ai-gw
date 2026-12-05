@@ -12,6 +12,8 @@ import {
   formatMode,
   reasoningLabel,
   modelSupportsReasoning,
+  labelNamesModel,
+  pillLevelOf,
 } from '../lib/gemini-mode.mjs';
 
 await runSuite('mode', async (t) => {
@@ -242,4 +244,16 @@ await runSuite('mode', async (t) => {
   t.eq(capOf({ completionCapMs: 120000 }), 120000, 'cap: the default stays 120 s');
   t.eq(capOf({ completionCapMs: 240000 }, 24000), 24000, 'cap: AI_GW_COMPLETION_MS still wins (tests pin it)');
   t.eq(capOf({}), 120000, 'cap: no ctx value and no env is the historical 120 s');
+
+  // --- 25차(2026-12-05): reading a pill whose level row did not take
+  const PILL_HIGH = 'Hydrogen\n높음 모드 선택 도구 열기, 현재 Hydrogen 높음 모드 사용 중';
+  const PILL_LOW = 'Hydrogen\n모드 선택 도구 열기, 현재 Hydrogen 모드 사용 중';
+  t.eq(labelNamesModel(PILL_HIGH, '4-hydrogen'), true, 'pill: the model name is in the label');
+  t.eq(labelNamesModel(PILL_HIGH, '4-neon'), false, 'pill: another model is not');
+  t.eq(labelNamesModel('Neon\n높음 모드 선택 도구 열기, 현재 Neon 높음 모드 사용 중', '4-neon'), true, 'pill: Neon');
+  t.eq(labelNamesModel('하이드로젠', '4-hydrogen'), true, 'pill: the Korean name counts');
+  t.eq(labelNamesModel('', '4-hydrogen'), false, 'pill: empty is no');
+  t.eq(pillLevelOf(PILL_HIGH), 'high', 'pill: 높음 is high');
+  t.eq(pillLevelOf(PILL_LOW), 'low', 'pill: an omitted level is 낮음 (2026-12 rule)');
+  t.eq(pillLevelOf('Neon\n보통 모드 선택 도구 열기'), 'standard', 'pill: 보통 is standard');
 });

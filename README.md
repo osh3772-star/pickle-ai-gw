@@ -384,6 +384,35 @@ Gemini가 답 대신 **자기 오류 카드**를 답변 자리에 그리는 일�
   의존하지 않습니다. 잠긴 행은 눌러도 선택되지 않으므로 `--model 4-carbon`은 `F-MODEL`로 끝납니다.
 - `4 Hydrogen`이 메뉴에 없는 UI에서는 이 사다리가 `row_missing`으로 조용히 건너뛰어집니다(15·20차 동작 그대로).
 - 중지 버튼이 **켜져 있는** 느린 답변은 예전 규칙 그대로 기다립니다(재전송 없음).
+- **사다리는 예산을 나눠 쓴다(25차, 2026-12-05 실측).** 위 표의 사다리는 그 자체로는 마지막 칸에 닿지
+  못했습니다: `--timeout 180`에서 `4 Neon`의 세 턴(카드 → 새 대화 카드 → 낮음)이 178초를 다 썼고,
+  마지막 `4 Hydrogen` 전환은 `fallbackModel`의 "남은 시간 30초 이상" 검사에 걸려 **아예 시작되지 않았습니다**
+  (`fallback_low_failed`, `exit 12`). 실측 두 가지로 고쳤습니다 —
+  (a) 턴마다 남은 예산을 남은 칸 수로 나눠 상한을 준다(`lib/budget.mjs planRungCap`; 마지막 칸은
+  답을 파일로 쓰는 꼬리 8초만 남기고 전부 받는다), (b) **아무것도 안 그리는 턴은 기다리지 않는다**:
+  모델 응답 요소·본문·글자가 하나도 안 나온 채 창(기본 45초, 긴 프롬프트는 글자당 10ms씩 최대 110초,
+  `stallWindowMs`)이 지나면 그 칸은 죽은 것으로 보고 다음 칸으로 넘어갑니다(`stalled:1`).
+  실측 대조: 같은 계정·같은 탭에서 `4 Neon`은 카드(약 3초) 또는 `turns:0 responses:0 chars:0`으로
+  107초 무응답이었고, `4 Hydrogen`은 12초에 답했습니다. 그래서 상한은 `detail.rung_caps`로 남고,
+  마지막 칸이 왜 안 돌았는지는 `fallback_hydrogen_unavailable:<why>`(no_time / switch_failed)로 남깁니다.
+  중지 버튼이 켜진 채 조용한 턴은 여전히 느린 답변으로 보고 기다립니다(모델을 바꾸면 다음 칸이
+  `F-BUSY`로 막히기 때문 — `slowNoTurn` 통합 케이스가 이 선을 지킵니다).
+- **모델 전환은 되는데 사고 수준 행이 안 먹는 상태(25차, 2026-12-05 실측).** 스톨 뒤 마지막 칸에서
+  앱이 `일상생활 지원 4 Hydrogen` 행은 받아 pill이 `Hydrogen 높음`이 됐지만, `낮음` 행 클릭은 3회 모두
+  무시됐습니다(`F-MODEL mode_not_applied`, reasons `reasoning_level`). 같은 전환이 **런 시작**에서는
+  통했습니다(`--model 4-hydrogen --reasoning low` → mode_raw `일상생활 지원 4 Hydrogen 낮음 …`, 12초에 답).
+  즉 앱 UI가 그 세션 상태에 갇힌 것이라, 이제 전환이 `mode_not_applied`면 **페이지를 한 번 새로 불러와
+  같은 전환을 다시** 합니다(`fallbackModel`, 1회). 그래도 수준이 안 먹으면 그 사실을 숨기지 않고
+  (`warnings=reasoning_not_applied`, stderr 한 줄, `reasoning=`에는 **실제 화면의 수준**) 그대로 시도합니다 —
+  실측으로 Hydrogen은 `낮음`에서는 답하고 `높음`에서는 답하지 않았으므로(2026-12-05 14:1x),
+  이 경로는 "실패를 줄이는" 것이지 "답을 보장하는" 것은 아닙니다. 모델이 안 바뀌었으면 예전처럼 실패이고
+  이유를 `hydrogen_error`/`hydrogen_detail`(wanted·seen·reasons·log)로 남깁니다.
+- **25차 실브라우저 왕복(2026-12-05, 같은 명령 `tools/live-check.sh --start-daemon --timeout 180`).**
+  같은 계정에서도 라운드마다 결과가 달랐습니다 — `4 Neon · 높음`이 24.9/27.6초에 그냥 답한 라운드 2회,
+  카드 → 새 대화 카드 → 낮음 실패 → **`4 Hydrogen · 낮음`이 7~13초에 답한** 라운드 4회(모두 exit 0,
+  `tries=4 recovered=1 fallback=hydrogen`, `rung_caps` 예: 35960/31399/81484ms), 그리고 수정 전
+  exit 12로 끝나던 라운드들. 즉 `4 Neon`의 실패는 **구간성**이고, 게이트웨이는 이제 어느 쪽이 와도
+  exit 0으로 끝납니다. 남은 실패 모양은 위의 "수준 행이 안 먹는" 경우 하나이며, 그때도 이유가 JSON에 남습니다.
 - `AI_GW_NO_RECOVER=1` = 한 턴만, `AI_GW_NO_FALLBACK=1` = 새 대화 재시도까지만(낮춤·Hydrogen 전환 없음).
 - 낮춰서 받은 답은 `reasoning=low`(실제로 답한 모드)로 노트·줄에 적히고 `fallback=low`가 이유를 말합니다.
   품질이 중요한 호출자는 `AI_GW_NO_FALLBACK=1`로 끄고 `--reasoning low`를 직접 쓰면 됩니다.
@@ -442,6 +471,7 @@ node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.m
 | `AI_GW_MENU_MS` | 2500 | 모드 메뉴 열림 대기 |
 | `AI_GW_SEND_MS` | 10000 | 전송 관찰 창 |
 | `AI_GW_DROP_MS` | 20000 | 전송 후 이만큼 아무 변화가 없으면 `dropped`(생성 요청 0건이면 중지 버튼과 무관) |
+| `AI_GW_STALL_MS` | 0(자동) | 아무것도 안 그리는 턴의 창. 0이면 프롬프트 길이로 자동(기본 45초, 글자당 10ms, 최대 110초) |
 | `AI_GW_MODE_ATTEMPTS` | 3 | 모드 재설정 시도 횟수 |
 | `AI_GW_CHUNK` | 1800 | 프롬프트 삽입 청크 크기 |
 | `AI_GW_STRICT_VERSION` | 1 | `Neon`처럼 버전 없는 라벨을 불신 |

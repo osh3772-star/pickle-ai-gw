@@ -33,7 +33,8 @@ import {
   DEFAULT_REASONING,
 } from '../lib/gemini-mode.mjs';
 import { treeToMarkdown, serializeResponse, DEFAULT_SKIP_CLASSES, DEFAULT_SKIP_LABELS, DEFAULT_SKIP_TAGS } from '../lib/dom2md.mjs';
-import { GEN_POST_RE, GEN_RPCIDS, MAX_RPCS, rpcIdOf, classifyGenerationPost, countGenerationPosts, netSummary, promptDropped, STALE_STOP_NOTE } from '../lib/netpost.mjs';
+import { GEN_POST_RE, GEN_RPCIDS, MAX_RPCS, rpcIdOf, classifyGenerationPost, countGenerationPosts, netSummary, promptDropped, promptStalled, STALE_STOP_NOTE } from '../lib/netpost.mjs';
+import { stallWindowMs } from '../lib/budget.mjs';
 import {
   pageProbe, pageReasoningLevel, pageIsModelOption, findAndTag, tagIndexedOption, clearMarker, selectEditorContents, pageDismissConsent,
   pageOpenChatMenu, pageClickChatDeleteItem, pageClickChatConfirm, pageChatGone,
@@ -331,6 +332,7 @@ function netLibPrelude() {
     `const classifyGenerationPost = ${classifyGenerationPost.toString()};`,
     `const countGenerationPosts = ${countGenerationPosts.toString()};`,
     `const promptDropped = ${promptDropped.toString()};`,
+    `const promptStalled = ${promptStalled.toString()};`,
   ].join('\n');
 }
 
@@ -378,6 +380,10 @@ export class GeminiAdapter extends ProviderAdapter {
     this.completionCapMs = envCap > 0 ? envCap : (ctxCap > 0 ? ctxCap : 120000);
     this.modeAttempts = Math.max(1, num('AI_GW_MODE_ATTEMPTS', 3));
     this.chunkSize = Math.max(200, num('AI_GW_CHUNK', 1800));
+    // 25차(2026-12-05): a mode that paints nothing at all for this long is dead
+    // for this rung (env-tunable; the window also grows with the prompt, because
+    // a long paste legitimately takes longer to paint its first turn).
+    this.stallMs = num('AI_GW_STALL_MS', 0);
     this.strictVersion = String(process.env.AI_GW_STRICT_VERSION ?? '1') !== '0';
     // P6 (19th loop): the tab's own network feed, counted through the daemon's
     // page.cdp/events. `null` until armed; `{on:false, reason}` on a daemon that
@@ -400,6 +406,24 @@ export class GeminiAdapter extends ProviderAdapter {
   }
 
   // ---------------------------------------------------------------- page ops
+  // The completion cap this turn may use. AI_GW_COMPLETION_MS (tests, an operator
+  // tuning for a slow page) wins over everything; otherwise the CLI's per-rung
+  // plan (ctx.completionCapMs) is read fresh, so a rung the ladder is about to
+  // run can be given less than the run's own cap. Falls back to the constructor
+  // value for a caller that never plans (a bare adapter in a test).
+  effectiveCapMs() {
+    const envCap = num('AI_GW_COMPLETION_MS', 0);
+    if (envCap > 0) return envCap;
+    const ctxCap = Number(this.ctx && this.ctx.completionCapMs) || 0;
+    return ctxCap > 0 ? ctxCap : this.completionCapMs;
+  }
+
+  // How long this rung may paint nothing before it is called dead.
+  stallWindow() {
+    if (this.stallMs > 0) return this.stallMs;
+    return stallWindowMs(String(this.lastPrompt || '').length);
+  }
+
   bodyProbe() {
     return `
 const __cfg = ${this.cfgJson(this.cfg)};
@@ -1379,7 +1403,12 @@ __aiGwEmit({ ok: true, ...__acc });
     // `outcome: unknown` with no chars, turns or stop evidence instead of this
     // command's own F-TIMEOUT/response_timeout. The loop now stops ~8s before the
     // cap and the bridge gets cap+6s, so the answer that exists is reported.
-    const cap = Math.max(10000, Number(this.completionCapMs) || 120000);
+    // 25차(2026-12-05): the cap is read at call time, not at construction. The CLI
+    // plans each recovery rung's share of the run (lib/budget.mjs) and writes it
+    // to ctx.completionCapMs; a cap frozen in the constructor made every rung
+    // believe it owned the whole budget, which is how the first dead rung ate
+    // 107 s of a 180 s run and starved the model that answers.
+    const cap = Math.max(10000, Number(this.effectiveCapMs()) || 120000);
     const left = Math.max(2000, this.ctx.deadline - Date.now() - 1500);
     const budget = Math.max(2000, Math.min(left, cap - 8000));
     // Sampling happens inside the page: one document, one acquire, no
@@ -1411,6 +1440,10 @@ const __started = Date.now();
 // page completely unchanged for 185s). Failing here lets the caller re-send in
 // 20s instead of burning the whole completion budget.
 const __dropMs = ${Math.max(8000, Math.min(this.dropMs, Math.floor(budget / 3)))};
+// 25차: a rung that paints nothing at all (no turn, no response, no text) for the
+// stall window is dead for THIS mode — the caller moves to the next rung instead
+// of spending the rest of the run on it.
+const __stallMs = ${Math.max(8000, Math.min(this.stallWindow(), Math.floor(budget)))};
 while (true) {
   // P6: the network first, the probe second — a request issued during this poll
   // belongs to this poll's verdict.
@@ -1437,12 +1470,18 @@ while (true) {
     __done = 'dropped';
     break;
   }
+  if (promptStalled({ turns: __turns, responses: __facts.responses, chars: __len, waitedMs: Date.now() - __started, stallMs: __stallMs })) {
+    // Nothing was painted at all for the whole window: no turn to duplicate, so
+    // the ladder is free to try another mode (a fresh chat on the next rung).
+    __done = 'stalled';
+    break;
+  }
   __lastLen = __len;
   if (Date.now() >= __deadline) { __done = 'timeout'; break; }
   const __left = __deadline - Date.now();
   await new Promise((r) => setTimeout(r, Math.max(100, Math.min(__pollMs, __left))));
 }
-__aiGwEmit({ ok: true, done: __done, facts: __facts, samples: __samples, chars: String(__facts && __facts.lastText || '').length, turns: Number(__facts && __facts.turns || 0), stop_seen: __stopSeen, stable_ms: __stableSince ? Date.now() - __stableSince : 0, net_on: __netOn ? 1 : 0, gen_posts: __netAcc.gen, net_requests: __netAcc.requests, gen_rpcs: __netAcc.rpcs, gen_rpcs_unknown: __netAcc.unknown_rpcs, gen_endpoints: __netAcc.endpoints, net_err: __netErr });
+__aiGwEmit({ ok: true, done: __done, stall_ms: __stallMs, facts: __facts, samples: __samples, chars: String(__facts && __facts.lastText || '').length, turns: Number(__facts && __facts.turns || 0), stop_seen: __stopSeen, stable_ms: __stableSince ? Date.now() - __stableSince : 0, net_on: __netOn ? 1 : 0, gen_posts: __netAcc.gen, net_requests: __netAcc.requests, gen_rpcs: __netAcc.rpcs, gen_rpcs_unknown: __netAcc.unknown_rpcs, gen_endpoints: __netAcc.endpoints, net_err: __netErr });
 `;
     const r = await this.phase('completion', body, { timeoutMs: Math.min(cap + 6000, budget + 10000) });
     const facts = r.facts || {};
@@ -1499,6 +1538,27 @@ __aiGwEmit({ ok: true, done: __done, facts: __facts, samples: __samples, chars: 
         net_on: Number(r.net_on || 0),
         selector_url: facts.url,
       };
+    }
+    if (r.done === 'stalled') {
+      // 25차: the wait ran its stall window with the page painting nothing at all.
+      // Same F-TIMEOUT/response_timeout shape (the caller's ladder reads it), and
+      // `stalled: 1` says the rung was cut for being dead rather than for running
+      // out of the run's budget — a distinction an operator can act on.
+      fail(STATUS.TIMEOUT, 'response_timeout', {
+        stalled: 1,
+        stall_ms: Number(r.stall_ms || 0),
+        waited_ms: Date.now() - started,
+        chars: 0,
+        turns: Number(r.turns || 0),
+        responses: Number(facts.responses || 0),
+        stop_visible: !!facts.stop,
+        stop_seen: !!r.stop_seen,
+        samples: Number(r.samples || 0),
+        ...netFacts,
+        url: facts.url,
+        body_len: facts.bodyLen,
+        hint: 'no turn, response or character appeared within the stall window for this mode — the run moves to the next rung',
+      });
     }
     fail(STATUS.TIMEOUT, 'response_timeout', {
       waited_ms: Date.now() - started,

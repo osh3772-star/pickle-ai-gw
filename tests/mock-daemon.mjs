@@ -36,6 +36,10 @@
 //   slowNoTurn: true       a generation POST leaves and the stop button stays,
 //                          but no turn/answer ever appears — a genuinely slow
 //                          answer the gateway must NOT treat as dropped
+//   stallNoStop: true      every send leaves a generation POST and then paints
+//                          NOTHING — no turn, no response, no stop (the live
+//                          25차 `4 Neon` shape, 2026-12-05)
+//   stallFirst: true       only the first send does that; later sends answer
 //   netPosts: 'none'       the app never posts a generation request (default:
 //                          'gen', a batchexecute POST with rpcids=ESY5D)
 //   hidePageMethods: [..]  the page object does not offer these calls (e.g.
@@ -226,6 +230,20 @@ function sendPrompt(state) {
     state.editor = '';
     state.selectionAll = false;
     state.generatingUntil = Date.now() + 3600 * 1000;
+    try { writeFileSync(join(stateDir, '.mock-sends'), String(state.sends)); } catch {}
+    return;
+  }
+  // The live 25차 shape (2026-12-05, `4 Neon`): the generation POST DID leave, the
+  // composer emptied, and then the page painted nothing at all — no turn, no
+  // response, no stop button. The gateway may not re-send in this conversation
+  // (the request may still be open server-side), but the rung is dead for this
+  // mode and the ladder has to move on.
+  if (sc.stallNoStop || (sc.stallFirst && state.sends === 1)) {
+    netGenerationPost(state);
+    try { writeFileSync(join(stateDir, '.mock-last-prompt'), state.editor); } catch {}
+    state.prompt = state.editor;
+    state.editor = '';
+    state.selectionAll = false;
     try { writeFileSync(join(stateDir, '.mock-sends'), String(state.sends)); } catch {}
     return;
   }
