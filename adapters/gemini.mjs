@@ -29,6 +29,7 @@ import {
   looksLikeModel,
   formatMode,
   modelSupportsReasoning,
+  pillTokensFor,
   DEFAULT_MODEL,
   DEFAULT_REASONING,
 } from '../lib/gemini-mode.mjs';
@@ -379,6 +380,25 @@ export class GeminiAdapter extends ProviderAdapter {
     const ctxCap = Number(this.ctx && this.ctx.completionCapMs) || 0;
     this.completionCapMs = envCap > 0 ? envCap : (ctxCap > 0 ? ctxCap : 120000);
     this.modeAttempts = Math.max(1, num('AI_GW_MODE_ATTEMPTS', 3));
+    // 26차(2026-12-10): the pill can paint a switch a beat after the click, so a
+    // readback first waits for the paint (waitPillFor): total budget, and how long
+    // a new paint must hold still before it is believed. A pill that never moves
+    // is waited on for the whole budget — the run fails honestly either way, and
+    // a switch that did take is never called rejected for being slow.
+    this.pillWaitMs = Math.max(0, num('AI_GW_PILL_MS', 4000));
+    // Later attempts already know what the app looks like after a click (attempt 1
+    // is where a cold paint shows up), so their readback does not spend the full
+    // patience again. 2.5 s is still generous: the live stale read measured
+    // 2026-12-10 took 2.2 s to paint (11 polls), and a retry must not be the one
+    // that reads a switch too early.
+    this.pillRetryWaitMs = Math.max(0, num('AI_GW_PILL_RETRY_MS', 2500));
+    this.pillSettleMs = Math.max(0, num('AI_GW_PILL_SETTLE_MS', 600));
+    // The pill (the whole model-picker subtree) is sometimes not painted at all
+    // for the first seconds of a cold page — measured 2026-12-10, twice:
+    // `switchers=0` with the composer up, and the very next run fine. The one
+    // reload the mode guard does is followed by a poll this long, not by a
+    // single read.
+    this.pillLateWaitMs = Math.max(0, num('AI_GW_PILL_LATE_MS', 8000));
     this.chunkSize = Math.max(200, num('AI_GW_CHUNK', 1800));
     // 25차(2026-12-05): a mode that paints nothing at all for this long is dead
     // for this rung (env-tunable; the window also grows with the prompt, because
@@ -593,9 +613,79 @@ __aiGwEmit({ ok: true, cleared: __r.cleared });
     return String(m.text || '').replace(/\s+/g, ' ').slice(0, 120);
   }
 
-  async readMode(phaseName) {
+  async readMode(phaseName, opts = {}) {
+    if (opts.wait) {
+      const w = await this.waitPillFor(phaseName + '_wait', opts.wait);
+      const label = this.labelOf(w.facts.mode);
+      return {
+        facts: w.facts,
+        label,
+        parsed: parseModeLabel(label),
+        wait: { matched: !!w.matched, changed: !!w.changed, polls: w.polls || 0, ms: w.ms || 0, from: w.from || '' },
+      };
+    }
     const facts = await this.probe(phaseName);
     return { facts, label: this.labelOf(facts.mode), parsed: parseModeLabel(this.labelOf(facts.mode)) };
+  }
+
+  // Wait, inside the page, for the pill to have painted the switch.
+  //
+  // 26차(2026-12-10). A readback used to be one probe taken a few hundred ms
+  // after the click. That probe is not the pill's final paint: 45차 실측에서
+  // `4 Neon`을 누른 직후 되읽기는 `Hydrogen`이었고 다음 런의 첫 화면은 `Neon`이었다
+  // — 즉 전환은 적용됐고 게이트웨이가 먼저 읽은 것이다. 지금은 한 문서 안에서
+  // 폴링하고(페이지 밖에서 폴링하면 샘플마다 데몬이 탭의 진행 중 작업을 끊는다 —
+  // waitInPage 참고) 다음 중 먼저 오는 것에서 멈춘다:
+  //   * pill 이 요청한 모델(과, pill 이 칠하는 수준)을 이름으로 보여준다 (`tokens`)
+  //   * 새 paint가 `settleMs` 동안 그대로 있다
+  //   * 예산이 끝난다 (전환이 정말 안 먹은 경우 — 읽은 값을 그대로 보고한다)
+  async waitPillFor(phaseName, { tokens = null, timeoutMs = 0, settleMs = 0 } = {}) {
+    const budget = Math.max(0, Number(timeoutMs) || this.pillWaitMs);
+    const settle = Math.max(0, Number(settleMs) || this.pillSettleMs);
+    const body = `
+const __cfg = ${this.cfgJson(this.cfg)};
+const __pageProbe = ${pageProbe.toString()};
+const __tokens = ${JSON.stringify(tokens || null)};
+const __deadline = Date.now() + ${budget};
+const __settle = ${settle};
+const __label = (f) => (f && f.mode) ? [f.mode.text, f.mode.aria, f.mode.title].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim() : '';
+const __test = (l) => {
+  if (!l || !__tokens || !__tokens.model) return false;
+  try {
+    if (!(new RegExp(__tokens.model, 'i')).test(l)) return false;
+    if (__tokens.level && !(new RegExp(__tokens.level, 'i')).test(l)) return false;
+    if (__tokens.negate && (new RegExp(__tokens.negate, 'i')).test(l)) return false;
+  } catch (e) { return false; }
+  return true;
+};
+const __start = Date.now();
+let __facts = await __page.evaluate(__pageProbe, __cfg);
+const __from = __label(__facts);
+let __prev = __from;
+let __polls = 0;
+let __changed = false;
+let __since = 0;
+let __matched = __test(__prev);
+while (!__matched && Date.now() < __deadline) {
+  await new Promise((r) => setTimeout(r, 200));
+  __facts = await __page.evaluate(__pageProbe, __cfg);
+  const __next = __label(__facts);
+  __polls++;
+  if (__next !== __prev) {
+    __prev = __next;
+    __changed = true;
+    __since = Date.now();
+    __matched = __test(__next);
+    continue;
+  }
+  if (__changed && Date.now() - __since >= __settle) break;
+}
+__aiGwEmit({ ok: true, facts: __facts, label: __prev, from: __from, matched: __matched, changed: __changed, polls: __polls, ms: Date.now() - __start });
+`;
+    const left = this.ctx.deadline - Date.now();
+    const r = await this.phase(phaseName, body, { timeoutMs: Math.min(left, budget + 15000) });
+    if (!r.facts) fail(STATUS.JS, 'probe_empty', { phase: phaseName });
+    return r;
   }
 
   // The consent click can re-render (or reload) the app: measured 2026-11-30, the
@@ -787,8 +877,8 @@ __aiGwEmit({ ok: true, facts: __facts, polls: __polls });
 
   // Read the mode the page is really in: pill first (cheap, no gesture), then
   // the menu when the pill cannot settle the model version or the level.
-  async readModeState(phaseName, wanted, attested = null) {
-    const pill = await this.readMode(phaseName);
+  async readModeState(phaseName, wanted, attested = null, opts = {}) {
+    const pill = await this.readMode(phaseName, opts);
     let facts = pill.facts;
     let label = pill.label;
     let parsed = pill.parsed;
@@ -798,7 +888,7 @@ __aiGwEmit({ ok: true, facts: __facts, polls: __polls });
       parsed = parseModeLabel(label);
     }
     const pillMatch = modeMatches(parsed, { ...wanted, attested });
-    let out = { facts, label, parsed, match: pillMatch, source: 'pill', menu: null };
+    let out = { facts, label, parsed, match: pillMatch, source: 'pill', menu: null, wait: pill.wait || null };
     if (pillMatch.ok && pillMatch.parsed) out.parsed = pillMatch.parsed;
     // Two reasons to ask the menu: the pill could not settle the question at
     // all (`model_unknown` / `model_version_unknown` / `reasoning_unknown`), or
@@ -980,7 +1070,13 @@ if (!__row) {
       this.ctx.log({ level: 'warn', msg: 'mode_pill_late', body: String(state.facts.bodyText || '').slice(0, 80) });
       try { await this.goto(GeminiAdapter.appUrl); } catch (e) {}
       await sleep(Math.min(1500, Math.max(0, this.appSettleMs)));
-      state = await this.readModeState('mode_read_after_reload', wanted);
+      // 26차(2026-12-10 실측): 이 재조회 뒤 **한 번만** 읽으면 안 된다. 콜드
+      // 페이지에서 picker 서브트리가 아직 안 그려진 상태(`switchers=0`, 편집기는
+      // 있음)가 67초 실패 두 번으로 나왔고, 바로 다음 같은 런은 32.8초에 성공했다.
+      // 재조회 후에는 pill을 잠깐 폴링한다 (없으면 나타날 때까지, 있으면 paint가
+      // 가라앉을 때까지).
+      state = await this.readModeState('mode_read_after_reload', wanted, null, { wait: { tokens: pillTokensFor(wanted), timeoutMs: this.pillLateWaitMs, settleMs: Math.min(this.pillSettleMs, 400) } });
+      log.push({ step: 'read_after_reload', wait: state.wait || null, label: state.label, reasons: state.match.reasons });
     }
     if (!state.facts.mode) {
       if (authLike(state.facts)) fail(STATUS.AUTH, 'login_required', { url: state.facts.url });
@@ -1026,8 +1122,10 @@ if (!__row) {
 
       await this.pressEscape();
       await this.clearPick();
-      state = await this.readModeState('mode_readback:' + attempt, wanted, attested);
-      log.push({ step: 'readback', attempt, source: state.source, label: state.label, reasons: state.match.reasons, ok: state.match.ok });
+      // 26차: 되읽기는 클릭 직후의 한 번 읽기가 아니라, pill이 그 전환을 칠할
+      // 때까지의 대기다.
+      state = await this.readModeState('mode_readback:' + attempt, wanted, attested, { wait: { tokens: pillTokensFor(wanted), timeoutMs: attempt === 1 ? this.pillWaitMs : this.pillRetryWaitMs } });
+      log.push({ step: 'readback', attempt, source: state.source, label: state.label, reasons: state.match.reasons, ok: state.match.ok, wait: state.wait || null });
       if (state.match.ok) {
         return { attempts: attempt, mode: formatMode(state.parsed), raw: state.label, parsed: state.parsed, warnings: state.match.warnings, source: state.source, log };
       }

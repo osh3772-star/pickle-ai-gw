@@ -68,7 +68,28 @@ export function pageProbe(arg) {
     attr(e, 'aria-checked') === 'true' ||
     attr(e, 'aria-selected') === 'true';
 
-  const btn = pick(cfg.modeButton);
+  // The mode button a person actually sees.
+  //
+  // 26차(2026-12-10): `pick` takes the first match in document order, and while
+  // the picker is open the switcher can hold more than one button (a row's own
+  // button, a copy inside the closing popover). Document order is not painting
+  // order, and a stale copy is one way a readback names the wrong mode — so a
+  // visible match wins, and a match that is not visible is only the fallback
+  // (a pill that is really missing must still be reported by its own name).
+  const pickShown = (sels) => {
+    let first = null;
+    const list = sels || [];
+    for (let i = 0; i < list.length; i++) {
+      let e = null;
+      try { e = document.querySelector(list[i]); } catch (err) { e = null; }
+      if (!e) continue;
+      if (visible(e)) return e;
+      if (!first) first = e;
+    }
+    return first;
+  };
+
+  const btn = pickShown(cfg.modeButton);
   const editor = pick(cfg.editor);
   const sendEl = pick(cfg.send);
   const stopEl = pick(cfg.stop);
@@ -144,7 +165,7 @@ export function pageProbe(arg) {
       } catch (err) { return ''; }
     })(),
     bodyLen: bodyEl ? String(bodyEl.innerText || '').length : 0,
-    mode: btn ? { text: txt(btn), aria: attr(btn, 'aria-label'), title: attr(btn, 'title'), container: btnParent.slice(0, 160) } : null,
+    mode: btn ? { text: txt(btn), aria: attr(btn, 'aria-label'), title: attr(btn, 'title'), vis: visible(btn), container: btnParent.slice(0, 160) } : null,
     editor: editor ? { present: true, text: editorText } : null,
     send: !!sendEl,
     sendLabel: sendEl ? (txt(sendEl) || attr(sendEl, 'aria-label')) : '',

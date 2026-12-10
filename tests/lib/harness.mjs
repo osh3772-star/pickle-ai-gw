@@ -24,6 +24,12 @@ export const FAST_ENV = {
   AI_GW_CHUNK: '200',
   AI_GW_STRICT_VERSION: '1',
   AI_GW_CHAT_STEP_MS: '10',
+  // 26차: the pill wait is patience for a real browser; tests keep it short and
+  // pin what they care about with `pillLagMs` in the scenario.
+  AI_GW_PILL_MS: '600',
+  AI_GW_PILL_RETRY_MS: '150',
+  AI_GW_PILL_SETTLE_MS: '200',
+  AI_GW_PILL_LATE_MS: '600',
 };
 
 export function tempDir(prefix = 'ai-gw-test-') {

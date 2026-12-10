@@ -14,6 +14,7 @@ import {
   modelSupportsReasoning,
   labelNamesModel,
   pillLevelOf,
+  pillTokensFor,
 } from '../lib/gemini-mode.mjs';
 
 await runSuite('mode', async (t) => {
@@ -256,4 +257,32 @@ await runSuite('mode', async (t) => {
   t.eq(pillLevelOf(PILL_HIGH), 'high', 'pill: 높음 is high');
   t.eq(pillLevelOf(PILL_LOW), 'low', 'pill: an omitted level is 낮음 (2026-12 rule)');
   t.eq(pillLevelOf('Neon\n보통 모드 선택 도구 열기'), 'standard', 'pill: 보통 is standard');
+
+  // --- 26차(2026-12-10): what a readback waits for before it believes the pill
+  const highTok = pillTokensFor({ model: '4-neon', reasoning: 'high' });
+  t.ok(new RegExp(highTok.model, 'i').test('Neon / 현재 Neon 모드 사용 중'), 'tokens: Neon names the model');
+  t.ok(new RegExp(highTok.model, 'i').test('네온'), 'tokens: the Korean name too');
+  t.ok(!new RegExp(highTok.model, 'i').test('Hydrogen / 현재 Hydrogen 모드 사용 중'), 'tokens: another model does not');
+  t.ok(new RegExp(highTok.level, 'i').test('Neon / 높음'), 'tokens: 높음 satisfies the level');
+  t.ok(!new RegExp(highTok.level, 'i').test('Neon'), 'tokens: a level-less pill does not');
+  t.eq(highTok.negate, '', 'tokens: 높음 needs no negative rule');
+
+  const lowTok = pillTokensFor({ model: '4-hydrogen', reasoning: 'low' });
+  t.ok(new RegExp(lowTok.model, 'i').test('Hydrogen / 현재 Hydrogen 모드 사용 중'), 'tokens(low): the model is named');
+  t.eq(lowTok.level, '', 'tokens(low): 낮음 is never painted, so there is no level word to wait for');
+  t.ok(new RegExp(lowTok.negate, 'i').test('Neon 높음'), 'tokens(low): another level on the pill means not yet');
+  t.ok(!new RegExp(lowTok.negate, 'i').test('Neon / 모드 선택 도구 열기, 현재 Neon 모드 사용 중'), 'tokens(low): a level-less pill is ready');
+
+  const proTok = pillTokensFor({ model: '2.5-pro', reasoning: 'auto' });
+  t.ok(new RegExp(proTok.model, 'i').test('2.5 Pro'), 'tokens: Pro');
+  t.ok(new RegExp(proTok.level, 'i').test('2.5 Pro 자동'), 'tokens: 자동 is the level word');
+
+  // --- 26차 wiring: the readback and the post-reload read go through the waiter
+  // (the behaviour itself is pinned by the integration `pill-lag` cases; this
+  // catches a future edit that quietly turns either back into a single probe).
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../adapters/gemini.mjs', import.meta.url), 'utf8');
+  t.ok(/async waitPillFor\(phaseName, \{ tokens/.test(src), 'wiring: the pill waiter exists');
+  t.ok(/mode_readback:' \+ attempt, wanted, attested, \{ wait:/.test(src), 'wiring: the readback waits for the paint');
+  t.ok(/mode_read_after_reload', wanted, null, \{ wait:/.test(src), 'wiring: the pill-late retry polls instead of reading once');
 });

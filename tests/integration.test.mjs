@@ -165,6 +165,51 @@ await runSuite('integration', async (t) => {
     t.contains(v2.warnings || '', 'reasoning_from_menu', 'hydrogen+level: the level came from the menu selection');
   });
 
+  // 2h2. 26차(2026-12-10): the pill paints a switch a beat late — the 45차 live
+  // shape (`4 Neon`을 눌렀는데 되읽기는 `Hydrogen`, 그리고 picker 는 rows 를 marked
+  // 하지 못해 `row_missing`). The readback must wait for the paint instead of
+  // declaring the switch rejected: one attempt, on the model that was asked for.
+  // `pillLagMs` makes the mock's pill show the mode as it was a second ago, and
+  // `menuNoSelection` takes away the menu's own marks — the combination that made
+  // the live run read `mode_not_applied` on an applied switch.
+  await withMock({ ui: 'v2', model: '4 Hydrogen', menuNoSelection: true, pillLagMs: 2500 }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '-p', 'pill이 늦게 칠해져도', '-o', out, '--timeout', '40'], { stateDir, lockDir, env: { AI_GW_PILL_MS: '5000' } });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'pill-lag: exit 0');
+    t.eq(v.status, 'ok', 'pill-lag: status ok');
+    t.eq(v.attempts, '1', 'pill-lag: one switch, not three (the readback waited for the paint)');
+    t.contains(v.mode, '4 Neon', 'pill-lag: the verdict names 4 Neon');
+    t.contains(v.mode, '높음', 'pill-lag: and 높음');
+    t.eq(v.reasoning, 'high', 'pill-lag: the level the run reports is 높음');
+    t.eq(readIf(out), EXPECTED_MD, 'pill-lag: the answer is written');
+    t.eq(readIf(join(stateDir, '.mock-last-prompt')), 'pill이 늦게 칠해져도', 'pill-lag: the prompt went out once');
+  });
+
+  // 2h3. the same lag on a level-only switch (Neon 높음 → Neon 낮음). The pill
+  // drops `낮음` entirely, so the waiter must not accept the stale `Neon 높음` as
+  // "Neon" — otherwise it reads a level that is one switch behind.
+  await withMock({ ui: 'v2', model: '4 Neon', reasoning: '높음', menuNoSelection: true, pillLagMs: 2500 }, async ({ dir, stateDir, lockDir }) => {
+    const out = join(dir, 'answer.md');
+    const r = await runCli(['ask', '--reasoning', 'low', '-p', '수준만 늦게 칠해져도', '-o', out, '--timeout', '40'], { stateDir, lockDir, env: { AI_GW_PILL_MS: '5000' } });
+    const v = verdict(r.stdout);
+    t.eq(r.code, 0, 'pill-lag level: exit 0');
+    t.eq(v.status, 'ok', 'pill-lag level: status ok');
+    t.eq(v.attempts, '1', 'pill-lag level: one switch attempt');
+    t.eq(v.reasoning, 'low', 'pill-lag level: the run reports 낮음');
+    t.contains(v.mode, '4 Neon · 낮음', 'pill-lag level: the readback names Neon at 낮음');
+  });
+
+  // 2h4. the regression guard the other way round: with the wait turned off
+  // (`AI_GW_PILL_MS=0`) the same lag makes the run read a stale pill and click
+  // again. Pinning it keeps the two tests above from passing for the wrong
+  // reason (a mock that no longer lags).
+  await withMock({ ui: 'v2', model: '4 Hydrogen', menuNoSelection: true, pillLagMs: 2500 }, async ({ stateDir, lockDir }) => {
+    const r = await runCli(['ask', '-p', '대기 없이 읽기', '--timeout', '40'], { stateDir, lockDir, env: { AI_GW_PILL_MS: '0' } });
+    const v = verdict(r.stdout);
+    t.ok(Number(v.attempts) >= 2, 'pill-lag no-wait: the stale pill costs a re-click', 'attempts=' + v.attempts);
+  });
+
   // 2f2. 22차: the live E2E shape as a mock — Hydrogen sitting at 낮음 (pill
   // `Hydrogen`) and `--reasoning high` must move it to `Hydrogen 높음`.
   await withMock({ ui: 'v2', model: '4 Hydrogen', reasoning: '낮음' }, async ({ dir, stateDir, lockDir }) => {

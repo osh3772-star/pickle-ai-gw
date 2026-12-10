@@ -20,6 +20,10 @@
 //   menuNoSelection: true  (ui:'v2') the menu paints no `selected` mark — the
 //                          live 2026-12-02 shape where the readback can only
 //                          rely on the pill + the row the run clicked
+//   pillLagMs: number      the pill paints the mode as it was this many ms ago —
+//                          the 45차 shape (switch applied, readback one state
+//                          behind). A readback that waits can beat it; one that
+//                          reads once cannot.
 //   modeVisible: false     no mode button at all
 //   streamMs: number       how long an answer "streams"
 //   stopForever: true      generation never ends (→ F-TIMEOUT)
@@ -183,6 +187,11 @@ function newPageState() {
     p.modeVisible = false;
   }
   saveChats(p);
+  // 26차(2026-12-10): the pill can paint a switch a beat late (45차 실측: `4 Neon`
+  // 클릭 직후 되읽기가 `Hydrogen`, 다음 런의 첫 화면은 `Neon`). The history lets
+  // `pillLagMs` paint the pill from a moment ago, so the click→read once→F-MODEL
+  // loop is reproducible without a browser.
+  p.modeHistory = [{ at: Date.now() - 60000, model: p.model, reasoning: p.reasoning }];
   return p;
 }
 
@@ -285,6 +294,14 @@ function sendPrompt(state) {
   try { writeFileSync(join(stateDir, '.mock-sends'), String(state.sends)); } catch {}
 }
 
+function setMode(state, model, reasoning) {
+  if (state.model === model && state.reasoning === reasoning) return;
+  state.model = model;
+  state.reasoning = reasoning;
+  if (!Array.isArray(state.modeHistory)) state.modeHistory = [];
+  state.modeHistory.push({ at: Date.now(), model, reasoning });
+}
+
 function onClick(node, state) {
   const role = (node.meta && node.meta.role) || '';
   if (role === 'mode') {
@@ -296,14 +313,14 @@ function onClick(node, state) {
     // it selects nothing (measured 2026-12-02, 자물쇠).
     if (Array.isArray(sc.lockedModels) && sc.lockedModels.includes(node.meta.model)) { state.menu = sc.ui === 'v2' ? null : 'models'; return; }
     if (sc.modeStuck) { state.menu = null; return; }
-    state.model = node.meta.model || firstLine(node.meta.text);
+    setMode(state, node.meta.model || firstLine(node.meta.text), state.reasoning);
     // The current UI closes the picker as soon as a model is chosen.
     state.menu = sc.ui === 'v2' ? null : (sc.noReasoningMenu ? null : 'reasoning');
     return;
   }
   if (role === 'reasoning-option') {
     if (sc.reasoningStuck) { state.menu = null; return; }
-    state.reasoning = node.meta.level || firstLine(node.meta.text);
+    setMode(state, state.model, node.meta.level || firstLine(node.meta.text));
     state.menu = null;
     return;
   }
@@ -371,17 +388,26 @@ function buildBody(state) {
   const body = el('body');
 
   if (state.modeVisible && sc.ui === 'v2') {
-    const disp = String(state.model || '').replace(/^\s*\d+(?:\.\d+)?\s*/, '') || state.model;
+    // `pillLagMs`: what the pill paints is a moment behind the state (`shown`).
+    let shown = { model: state.model, reasoning: state.reasoning };
+    const lag = Number(sc.pillLagMs);
+    if (lag > 0 && Array.isArray(state.modeHistory) && state.modeHistory.length) {
+      const cut = Date.now() - lag;
+      let hit = state.modeHistory[0];
+      for (const h of state.modeHistory) if (h.at <= cut) hit = h;
+      shown = hit;
+    }
+    const disp = String(shown.model || '').replace(/^\s*\d+(?:\.\d+)?\s*/, '') || shown.model;
     // 22차(2026-12-02), live: the pill paints the level only when it is not
     // 낮음 — `Neon 높음` / `Hydrogen 높음`, but plain `Neon` / `Hydrogen` at 낮음.
     // The 21차 mock special-cased Hydrogen; the real rule is the 음 omission
     // for every model, and that is what used to be misread as
     // `reasoning_unknown`.
-    const lvl = state.reasoning && state.reasoning !== '낮음' ? ' ' + state.reasoning : '';
+    const lvl = shown.reasoning && shown.reasoning !== '낮음' ? ' ' + shown.reasoning : '';
     const btn = el(
       'button',
       { 'aria-label': `모드 선택 도구 열기, 현재 ${disp}${lvl} 모드 사용 중`, title: 'mode' },
-      [textNode(disp + (lvl ? '\n' + state.reasoning : ''))],
+      [textNode(disp + (lvl ? '\n' + shown.reasoning : ''))],
       { role: 'mode' }
     );
     append(body, el('bard-mode-switcher', {}, [el('div', { class: 'pill-ui-logo-container' }, [btn])]));

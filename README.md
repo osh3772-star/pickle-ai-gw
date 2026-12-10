@@ -222,6 +222,16 @@ Chrome을 띄우지 않고, 페이지가 없으면 `page` 표면만 `unverified`
   어디서 온 버전인지 남깁니다. 클릭 없이 알약만 보고 통과하지는 않습니다(예전 엄격함 그대로).
   다르면 `4 Neon` → `사고 수준 → 높음`을 골라 클릭하고 **다시 읽어** 확인합니다.
   `2.5 Pro 자동` 같은 상태로 보내는 사고를 원천 차단하는 지점입니다.
+  ④ 26차(2026-12-10) — **되읽기는 클릭 직후의 한 번 읽기가 아니라 pill이 그 전환을 칠할 때까지의
+  대기입니다.** 실측(45차): `4 Neon`을 눌렀고 전환도 적용됐는데 되읽기가 직전 상태 `Hydrogen`을
+  읽어 `F-MODEL mode_not_applied`로 끝났고, 다음 실행의 첫 화면은 `Neon`이었습니다(메뉴 rows도
+  marked가 없어 `row_missing`). 지금은 클릭 뒤 한 문서 안에서(`waitInPage`와 같은 이유로) pill이
+  요청한 모델 — pill이 칠하는 수준이면 그 수준까지 — 을 보여줄 때까지, 또는 새 paint가
+  `AI_GW_PILL_SETTLE_MS`(600ms) 동안 그대로 있을 때까지 폴링한 뒤 읽습니다(`waitPillFor`).
+  첫 시도는 `AI_GW_PILL_MS`(4s)까지 기다리고, 두 번째 이후 시도는 이미 앱이 얼마나 느린지 아는
+  상태이므로 `AI_GW_PILL_RETRY_MS`(2.5s)만 기다립니다. 알약이 아예 늦게 그려지는 페이지(실측
+  2026-12-10: `switchers=0`·편집기는 정상, 바로 다음 실행은 성공)에서는 앱 URL 재조회 뒤 한 번
+  읽고 끝내지 않고 최대 `AI_GW_PILL_LATE_MS`(8s) 동안 기다립니다.
 - **클릭은 한 스크립트 안에서**: 행 찾기 → 표시 → 클릭을 서로 다른 phase 로 나누면 그 사이
   (100~300ms)에 Angular 가 메뉴를 다시 그려 표시가 붙은 노드가 사라집니다(`element_not_found`).
   그래서 `pickRow()` 가 한 phase 안에서 찾고·표시하고·누릅니다.
@@ -473,6 +483,10 @@ node /workspace/pickle-ultra/bin/cdp-daemon.mjs            # 또는 cdp-client.m
 | `AI_GW_DROP_MS` | 20000 | 전송 후 이만큼 아무 변화가 없으면 `dropped`(생성 요청 0건이면 중지 버튼과 무관) |
 | `AI_GW_STALL_MS` | 0(자동) | 아무것도 안 그리는 턴의 창. 0이면 프롬프트 길이로 자동(기본 45초, 글자당 10ms, 최대 110초) |
 | `AI_GW_MODE_ATTEMPTS` | 3 | 모드 재설정 시도 횟수 |
+| `AI_GW_PILL_MS` | 4000 | 모드 되읽기 전, pill이 전환을 칠할 때까지 기다리는 상한(첫 시도) |
+| `AI_GW_PILL_RETRY_MS` | 2500 | 같은 대기(두 번째 이후 시도) |
+| `AI_GW_PILL_SETTLE_MS` | 600 | 새로 칠해진 pill이 이만큼 그대로 있어야 믿는다 |
+| `AI_GW_PILL_LATE_MS` | 8000 | pill이 통째로 늦게 그려질 때(재조회 뒤) 기다리는 상한 |
 | `AI_GW_CHUNK` | 1800 | 프롬프트 삽입 청크 크기 |
 | `AI_GW_STRICT_VERSION` | 1 | `Neon`처럼 버전 없는 라벨을 불신 |
 | `AI_GW_CHAT_STEP_MS` | 700 | 대화 정리: 행 메뉴 → 삭제 → 확인 사이 대기 |
@@ -491,7 +505,8 @@ bash tests/run-tests.sh --only <이름,이름>  (mode, dom2md, serialize, extrac
 - `tests/fake-dom.mjs` — 필요한 만큼의 DOM과 CSS 셀렉터 엔진(`[attr*=v]`, descendant, `>` 등)
 - `tests/mock-daemon.mjs` — **진짜 cdp-daemon 프로토콜**(유닉스 소켓, NDJSON, `taskSpace/acquirePage`)로
   어댑터가 만든 스크립트를 그대로 실행. 시나리오 파일로 `auth`, 초기 모드, `modeStuck`, `reasoningStuck`,
-  `stopForever`, `sendNoop`, 스트리밍 시간을 바꿉니다.
+  `stopForever`, `sendNoop`, 스트리밍 시간, `pillLagMs`(pill이 전환을 한 박자 늦게 칠하는 45차 실측 모양)를
+  바꿉니다.
 - `mode` — 라벨 파싱/비교/옵션 매칭 (높음·자동·2.5 Pro·버전 없는 라벨 경계)
 - `chat-cleanup` — 실행이 만든 대화의 삭제: 기본 삭제(`cleanup=deleted`), `--keep-chat`, 삭제 실패에도
   결과 파일·exit code 유지(`cleanup_failed`), 이어 쓴 대화는 안 지움(`skipped_existing`),
@@ -501,7 +516,8 @@ bash tests/run-tests.sh --only <이름,이름>  (mode, dom2md, serialize, extrac
 - `lock` — 경합/죽은 PID/만료 TTL/반쯤 쓰인 락/프로필 격리
 - `bridge` — 소켓 프로토콜, 페이지 예외 표면화, 타임아웃 `outcome=unknown`, 데몬 없음 `F-NET`
 - `integration` — 실제 CLI 프로세스로 시나리오: 정상/모드 재설정/모드 고착/모드 버튼 없음/
-  로그인 필요/세션 없음/응답 타임아웃+부분파일(`failed/`)/전송 안 됨/긴 프롬프트/`--json`/`--stdout`/
+  pill 지연(되읽기가 기다려야 하는 45차 모양)/로그인 필요/세션 없음/응답 타임아웃+부분파일(`failed/`)/
+  전송 안 됨/긴 프롬프트/`--json`/`--stdout`/
   `--keep-alive`/스켈레톤/데몬 없음/락 경합/인자 오류/providers/doctor/노트 볼트 생성·목차·manifest·재사용
 - `notes` — 노트 형식: slug 규칙, frontmatter 왕복(콜론·따옴표·줄바꿈, 숫자·불리언 인용), 목차 재생성
   idempotent, manifest 내용, 검색(히트·미스·AND·태그·본문 우선), 재사용 히트/미스(모델·나이·status),
